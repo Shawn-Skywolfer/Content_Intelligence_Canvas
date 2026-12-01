@@ -3,6 +3,15 @@ on:
   push:
     branches: [release/cloud-offline-v0.3.29]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name'
+        required: true
+        default: 'v0.3.33-cloud.2'
+      title:
+        description: 'Release title'
+        required: true
+        default: '内容智能工作台 Linux 离线依赖版 v0.3.33-cloud.2'
 permissions:
   contents: write
 concurrency:
@@ -41,5 +50,7 @@ jobs:
       - name: 发布全新离线依赖版
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || 'v0.3.33-cloud.2' }}
+          RELEASE_TITLE: ${{ inputs.title || '内容智能工作台 Linux 离线依赖版 v0.3.33-cloud.2' }}
         run: |
-          gh release create v0.3.29-cloud.2 "$PACKAGE" --target "$GITHUB_SHA" --title '内容智能工作台 Linux 离线依赖版' --notes-file packaging/cloud/OFFLINE.md
+          gh release create "$RELEASE_TAG" "$PACKAGE" --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file packaging/cloud/OFFLINE.md
