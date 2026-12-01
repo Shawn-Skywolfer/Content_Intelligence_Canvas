@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,9 @@ class RetrievalConfig:
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -47,8 +51,9 @@ class Settings(BaseSettings):
     def check_prefix(cls, value: str) -> str:
         import re
         prefix = value.strip("/")
-        if prefix and not re.fullmatch(r"[A-Za-z]+", prefix):
-            raise ValueError("服务前缀只能包含英文字母")
+        if prefix and not re.fullmatch(r"[A-Za-z0-9_-]+", prefix):
+            logger.warning("忽略非法服务前缀 %r：仅允许字母、数字、下划线和短横线", value)
+            return ""
         return "/" + prefix if prefix else ""
 
     @property

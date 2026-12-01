@@ -6,7 +6,7 @@
 
 上传外层完整的 `ContentIntelligenceCanvas-14位时间戳.zip`，不要单独上传里面的 ZIP。根目录含 `front.zip` 和触发 Linux/K8s 链路的 `backend.zip`；前者为静态网页，后者为实际后端源码。服务名为 `ContentIntelligenceCanvas`，无 WinOs 前缀。平台按自己的 Dockerfile 构建，无需另建 Windows 服务。
 
-backend.zip 根目录同时提供 requirement.txt、requirements.txt、requirements.lock.txt 和 manage.py，检测信号 requirement.txt 为单数。依赖清单引用锁文件。平台应使用 Python 3.11.4，运行 `python manage.py`，安装命令为 `pip install -r requirement.txt`。
+backend.zip 根目录同时提供 requirement.txt、requirements.txt、requirements.lock.txt 和 manage.py，检测信号 requirement.txt 为单数。源码依赖清单可独立执行 `pip install -r requirement.txt`，离线或精确版本构建可结合 `requirements.lock.txt` 使用。平台应使用 Python 3.11.4，运行 `python manage.py`。
 
 必要环境变量：
 
