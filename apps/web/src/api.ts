@@ -1,12 +1,14 @@
 import { t, getLocale, uiMessage } from "./i18n";
 
+const DEV_API_BASE = import.meta.env.DEV ? "http://localhost:8000" : "";
+
 export function resolveApiBase(
   pathname = typeof window === "undefined" ? "" : window.location.pathname,
   configuredBase: string | undefined = import.meta.env.VITE_API_BASE,
   dev = import.meta.env.DEV,
 ) {
   if (configuredBase) return configuredBase.replace(/\/+$/, "");
-  if (dev) return "http://localhost:8000";
+  if (dev && DEV_API_BASE) return DEV_API_BASE;
   const match = /^(.*?)\/static\/([A-Za-z]+)\//.exec(pathname);
   if (!match) return "";
   const parent = match[1] === "/static" ? "" : match[1];
