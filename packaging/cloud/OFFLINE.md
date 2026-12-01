@@ -1,6 +1,6 @@
 # 内容智能工作台 Linux 离线依赖版
 
-本包用于 cloud-deploy-app 的 Linux/K8s 链路。上传整个 ContentWorkbench-时间戳.zip，不拆分内部 ZIP；顶层包含 front.zip、backend.zip 和清单。
+本包用于 cloud-deploy-app 的 Linux/K8s 链路。上传整个 ContentIntelligenceCanvas-时间戳.zip，不拆分内部 ZIP；顶层包含 front.zip、backend.zip 和清单。
 
 ## 与小体积源码版的区别
 
@@ -10,12 +10,12 @@
 
 ## 配置与启动
 
-- SERVICE_PREFIX=/ContentWorkbench，与网关和前端构建保持一致。
+- SERVICE_PREFIX=/ContentIntelligenceCanvas，与网关和前端构建保持一致。
 - HOST=0.0.0.0，PORT 由平台注入；入口 python manage.py。
 - DATA_DIR 指向持久化 PVC，使用单副本、Recreate 更新策略。
 - CORS_ORIGINS 设置实际访问域名；推荐平台统一鉴权、HTTPS。
 - 可选 CIC_SERVER_USERNAME（默认 admin）、CIC_SERVER_PASSWORD 启用服务端 Basic 鉴权；避免与平台 Authorization 冲突。
-- 健康探针 /api/health 与 /ContentWorkbench/api/health 无鉴权返回 200；无服务前缀的业务接口返回 404。
+- 健康探针 /api/health 与 /ContentIntelligenceCanvas/api/health 无鉴权返回 200；普通业务接口默认同时支持带前缀与网关剥离前缀两种路径，CIC_STRICT_PREFIX=1 时裸业务路径返回 404。
 - API Key、Wiki、项目数据不在公开交付包内。首次部署后在设置页配置模型并上传 Wiki ZIP，数据写入 PVC。现有服务升级沿用同一 DATA_DIR/PVC。
 - 离线安装不等于离线 AI：调用外部模型和网页搜索仍需相应网络；可配置内网模型与代理。
 

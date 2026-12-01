@@ -7,11 +7,11 @@ on:
       tag:
         description: 'Release tag name'
         required: true
-        default: 'v0.3.33-cloud.1'
+        default: 'v0.3.34-cloud.1'
       title:
         description: 'Release title'
         required: true
-        default: '内容智能工作台 Linux/K8s 规范源码版 v0.3.33-cloud.1'
+        default: '内容智能工作台 Linux/K8s 规范源码版 v0.3.34-cloud.1'
 permissions:
   contents: write
 concurrency:
@@ -31,7 +31,7 @@ jobs:
       - name: 校验内部锁文件并构建带前缀的前端
         working-directory: apps/web
         env:
-          VITE_API_BASE: /ContentWorkbench
+          VITE_API_BASE: /ContentIntelligenceCanvas
         run: |
           python -c "from pathlib import Path; s=Path('package-lock.json').read_text(); assert 'registry.npmjs.org' not in s and 'registry.npmmirror.com' not in s"
           python ../../scripts/prepare_public_ci_lock.py
@@ -53,14 +53,14 @@ jobs:
       - name: 构建不可变外层包并解包验证
         run: |
           python scripts/build_cloud_release.py --output release-artifacts
-          PACKAGE=$(find release-artifacts -maxdepth 1 -name 'ContentWorkbench-*.zip')
+          PACKAGE=$(find release-artifacts -maxdepth 1 -name 'ContentIntelligenceCanvas-*.zip')
           python scripts/verify_cloud_release.py "$PACKAGE"
           echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
           sha256sum "$PACKAGE"
       - name: 发布全新云端发行版
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || 'v0.3.33-cloud.1' }}
-          RELEASE_TITLE: ${{ inputs.title || '内容智能工作台 Linux/K8s 规范源码版 v0.3.33-cloud.1' }}
+          RELEASE_TAG: ${{ inputs.tag || 'v0.3.34-cloud.1' }}
+          RELEASE_TITLE: ${{ inputs.title || '内容智能工作台 Linux/K8s 规范源码版 v0.3.34-cloud.1' }}
         run: |
           gh release create "$RELEASE_TAG" "$PACKAGE" --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file packaging/cloud/DEPLOYMENT.md

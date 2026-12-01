@@ -84,7 +84,7 @@ def build(root: Path, output: Path, service: str, timestamp: str | None = None, 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--service", default="ContentWorkbench")
+    parser.add_argument("--service", default="ContentIntelligenceCanvas")
     parser.add_argument("--output", type=Path, default=Path("release-artifacts"))
     parser.add_argument("--wheelhouse", type=Path)
     args = parser.parse_args()

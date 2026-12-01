@@ -79,7 +79,10 @@ def test_same_tab_same_day_is_counted_once_and_body_is_limited(analytics_client)
         "counted": False,
         "result": "duplicate_tab_day",
     }
-    assert client.get("/api/usage/summary").json()["counted_uses"] == 1
+    summary = client.get("/api/usage/summary")
+    assert summary.json()["counted_uses"] == 1
+    assert summary.headers["cache-control"] == "no-store"
+    assert summary.headers["x-content-type-options"] == "nosniff"
     assert client.post("/api/usage/track", content=b"x" * 4097).status_code == 413
 
 
@@ -222,13 +225,13 @@ def test_environment_password_is_managed_and_track_rate_is_limited(tmp_path, mon
 
 def test_cloud_prefix_basic_auth_persistence_csv_and_backup_restore(analytics_client, monkeypatch):
     client, data_dir = analytics_client
-    monkeypatch.setenv("SERVICE_PREFIX", "/ContentWorkbench")
+    monkeypatch.setenv("SERVICE_PREFIX", "/ContentIntelligenceCanvas")
     monkeypatch.setenv("CIC_SERVER_PASSWORD", "cloud-password")
     prefixed = TestClient(create_cloud_app())
-    assert prefixed.get("/ContentWorkbench/api/health").status_code == 200
+    assert prefixed.get("/ContentIntelligenceCanvas/api/health").status_code == 200
     assert not (data_dir / "app.db").exists()
     login_response = prefixed.post(
-        "/ContentWorkbench/api/analytics/admin/login",
+        "/ContentIntelligenceCanvas/api/analytics/admin/login",
         json={"username": "Admin", "password": DEFAULT_PASSWORD},
         auth=("admin", "cloud-password"),
     )
@@ -236,31 +239,31 @@ def test_cloud_prefix_basic_auth_persistence_csv_and_backup_restore(analytics_cl
     token = login_response.json()["token"]
     basic = ("admin", "cloud-password")
     tracked = prefixed.post(
-        "/ContentWorkbench/api/usage/track",
+        "/ContentIntelligenceCanvas/api/usage/track",
         json=event("event-formula", "tab-cloud", "visitor-cloud", trigger_action="=2+2"),
         auth=basic,
     )
     assert tracked.status_code == 200 and tracked.json()["total_uses"] == 1
     headers = {"X-Admin-Token": token}
-    csv_response = prefixed.get("/ContentWorkbench/api/analytics/admin/export/events.csv", auth=basic, headers=headers)
+    csv_response = prefixed.get("/ContentIntelligenceCanvas/api/analytics/admin/export/events.csv", auth=basic, headers=headers)
     assert csv_response.status_code == 200
     assert "Content-Disposition" in csv_response.headers
     assert "'=2+2" in csv_response.content.decode("utf-8-sig")
-    backup_response = prefixed.get("/ContentWorkbench/api/analytics/admin/export/backup.json", auth=basic, headers=headers)
+    backup_response = prefixed.get("/ContentIntelligenceCanvas/api/analytics/admin/export/backup.json", auth=basic, headers=headers)
     assert backup_response.status_code == 200
     backup = backup_response.json()
     assert backup["events"][0]["event_id"] == "event-formula"
     assert prefixed.get(
-        "/ContentWorkbench/api/analytics/admin/storage", auth=basic, headers=headers
+        "/ContentIntelligenceCanvas/api/analytics/admin/storage", auth=basic, headers=headers
     ).json()["wal_mode"] == "wal"
     restarted = TestClient(create_cloud_app())
-    assert restarted.get("/ContentWorkbench/api/usage/summary", auth=basic).json()["counted_uses"] == 1
+    assert restarted.get("/ContentIntelligenceCanvas/api/usage/summary", auth=basic).json()["counted_uses"] == 1
 
     restored_dir = data_dir.parent / "restored"
     monkeypatch.setenv("DATA_DIR", str(restored_dir))
     restored = TestClient(create_cloud_app())
     imported = restored.post(
-        "/ContentWorkbench/api/analytics/admin/import/backup.json?apply_base=1",
+        "/ContentIntelligenceCanvas/api/analytics/admin/import/backup.json?apply_base=1",
         json=backup,
         auth=basic,
         headers=headers,
@@ -270,7 +273,7 @@ def test_cloud_prefix_basic_auth_persistence_csv_and_backup_restore(analytics_cl
     assert imported.json()["counted_uses"] == 1
     assert imported.json()["total_uses"] == 1
     duplicate = restored.post(
-        "/ContentWorkbench/api/analytics/admin/import/backup.json",
+        "/ContentIntelligenceCanvas/api/analytics/admin/import/backup.json",
         json=backup,
         auth=basic,
         headers=headers,
