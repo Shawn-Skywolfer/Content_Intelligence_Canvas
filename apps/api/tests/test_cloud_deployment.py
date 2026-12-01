@@ -4,6 +4,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 import zipfile
 import pytest
 from fastapi.testclient import TestClient
@@ -111,3 +113,64 @@ def test_package_structure_is_immutable_and_excludes_runtime_data(tmp_path):
             assert backend.read("requirement.txt") == backend.read("requirements.txt")
     with pytest.raises(FileExistsError):
         module.build(fake, tmp_path / "output", "ContentIntelligenceCanvas", "20261027010101")
+
+
+def test_cloud_manage_commands_and_bind_resolution(tmp_path, monkeypatch, capsys):
+    root = Path(__file__).resolve().parents[3]
+    spec = importlib.util.spec_from_file_location("cloud_manage", root / "packaging/cloud/manage.py")
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "load_settings", lambda: SimpleNamespace(data_dir=tmp_path))
+    for command in ("check", "migrate"):
+        monkeypatch.setattr(sys, "argv", ["manage.py", command])
+        module.main()
+    assert capsys.readouterr().out.splitlines() == ["ok", f"数据目录就绪：{tmp_path}"]
+
+    calls = []
+    monkeypatch.setattr(module, "runserver", calls.append)
+    for args in (
+        [],
+        ["runserver"],
+        ["runserver", "0.0.0.0:8000"],
+        ["runserver", "--noreload", "127.0.0.1:9002"],
+        ["--host", "127.0.0.1", "--port", "9001"],
+        ["9003"],
+        ["--unknown", "value"],
+    ):
+        monkeypatch.setattr(sys, "argv", ["manage.py", *args])
+        module.main()
+    assert calls == [
+        [],
+        [],
+        ["0.0.0.0:8000"],
+        ["--noreload", "127.0.0.1:9002"],
+        ["--host", "127.0.0.1", "--port", "9001"],
+        ["9003"],
+        ["--unknown", "value"],
+    ]
+
+    monkeypatch.delenv("HOST", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("SERVER_PORT", raising=False)
+    assert module._resolve_bind([]) == ("0.0.0.0", 8000)
+    assert module._resolve_bind(["--noreload", "127.0.0.1:9002"]) == ("127.0.0.1", 9002)
+    assert module._resolve_bind(["--host", "127.0.0.1", "--port", "9001"]) == ("127.0.0.1", 9001)
+    assert module._resolve_bind(["9003"]) == ("0.0.0.0", 9003)
+    monkeypatch.setenv("HOST", "")
+    monkeypatch.setenv("PORT", "")
+    assert module._resolve_bind([]) == ("0.0.0.0", 8000)
+
+
+def test_cloud_prefix_allows_alphanumeric_underscore_and_hyphen(monkeypatch):
+    monkeypatch.setenv("SERVICE_PREFIX", "/Content_Intelligence-Canvas01/")
+    monkeypatch.delenv("API_BASE", raising=False)
+    monkeypatch.delenv("SERVER_SERVICE_NAME", raising=False)
+    assert Settings.from_env().service_prefix == "/Content_Intelligence-Canvas01"
+
+
+@pytest.mark.parametrize("value", ["https://example.invalid/service", "invalid prefix"])
+def test_cloud_invalid_prefix_environment_falls_back_with_warning(monkeypatch, caplog, value):
+    monkeypatch.setenv("SERVICE_PREFIX", value)
+    monkeypatch.delenv("API_BASE", raising=False)
+    monkeypatch.delenv("SERVER_SERVICE_NAME", raising=False)
+    assert Settings.from_env().service_prefix == ""
+    assert "忽略非法服务前缀" in caplog.text
