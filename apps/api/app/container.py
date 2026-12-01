@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from functools import lru_cache
 
 from app.config import Settings
@@ -64,6 +65,17 @@ class AppContainer:
         )
 
 
+_container_lock = threading.Lock()
+
+
 @lru_cache(maxsize=1)
-def get_container() -> AppContainer:
+def _cached_container() -> AppContainer:
     return AppContainer(Settings.from_env())
+
+
+def get_container() -> AppContainer:
+    with _container_lock:
+        return _cached_container()
+
+
+get_container.cache_clear = _cached_container.cache_clear
