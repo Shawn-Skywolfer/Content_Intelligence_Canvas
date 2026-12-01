@@ -61,6 +61,9 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
                 time.sleep(.25)
             else: raise RuntimeError("解包服务启动超时")
             assert json.loads(data) == {"status": "ok"}
+            if not attempt:
+                assert not (root / "persistent/app.db").exists()
+                assert not (root / "persistent/usage_analytics.db").exists()
             assert request("/api/projects")[0] == 404
             assert request(prefix + "/api/projects", authenticated=False)[0] == 401
             assert request(prefix + "/api/missing")[0] == 404
@@ -69,6 +72,24 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
                            headers={"Origin": "https://platform.example", "Access-Control-Request-Method": "GET"})
             assert cors[0] == 200 and cors[2]["access-control-allow-origin"] == "https://platform.example"
             if not attempt:
+                status, data, _ = request(prefix + "/api/analytics/admin/login", "POST", {"username": "Admin", "password": "Admin@2026"})
+                assert status == 200
+                analytics_headers = {"X-Admin-Token": json.loads(data)["token"]}
+                usage_event = {"event_id": "cloud-acceptance-event", "tab_session_id": "cloud-acceptance-tab",
+                               "visitor_id": "cloud-acceptance-visitor", "trigger_kind": "button_click",
+                               "trigger_action": "acceptance", "view_name": "canvas", "locale": "zh-CN"}
+                status, data, _ = request(prefix + "/api/usage/track", "POST", usage_event)
+                assert status == 200 and json.loads(data)["counted"] is True
+                status, data, _ = request(prefix + "/api/usage/track", "POST", usage_event)
+                assert status == 200 and json.loads(data)["result"] == "duplicate_tab_day"
+                status, data, _ = request(prefix + "/api/analytics/admin/stats", headers=analytics_headers)
+                assert status == 200 and json.loads(data)["totals"]["dau"] == 1
+                status, data, response_headers = request(prefix + "/api/analytics/admin/export/events.csv",
+                    headers={**analytics_headers, "Origin": "https://platform.example"})
+                assert status == 200 and "Content-Disposition" in response_headers
+                assert "content-disposition" in response_headers.get("access-control-expose-headers", "").lower()
+                status, data, _ = request(prefix + "/api/analytics/admin/export/backup.json", headers=analytics_headers)
+                assert status == 200 and json.loads(data)["events"][0]["event_id"] == "cloud-acceptance-event"
                 status, data, _ = request(prefix + "/api/projects", "POST", {"name": "解包验收", "idea": "前缀与持久化", "brief": ""})
                 assert status == 200
                 project = json.loads(data)
@@ -82,9 +103,12 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
             else:
                 assert json.loads(request(prefix + "/api/projects")[1])[0]["id"] == project["id"]
                 assert json.loads(request(prefix + "/api/knowledge-sources")[1])
+                summary = json.loads(request(prefix + "/api/usage/summary")[1])
+                assert summary["counted_uses"] == 1 and summary["total_uses"] == 1
             process.terminate(); process.wait(timeout=15); process = None
         print(json.dumps({"package": package.name, "bytes": package.stat().st_size, "python": sys.version.split()[0],
-                          "prefix_health": "通过", "authentication": "通过", "project_canvas": "通过", "wiki_zip": "通过", "restart_persistence": "通过", "relative_assets": "通过"}, ensure_ascii=False))
+                          "prefix_health": "通过", "authentication": "通过", "project_canvas": "通过", "wiki_zip": "通过",
+                          "usage_analytics": "通过", "restart_persistence": "通过", "relative_assets": "通过"}, ensure_ascii=False))
     except Exception:
         log.flush(); print((root / "acceptance.log").read_text(encoding="utf-8"), file=sys.stderr)
         raise

@@ -1,5 +1,6 @@
 """按平台约定提供前缀、健康检查与服务器鉴权。"""
 from __future__ import annotations
+import atexit
 import base64
 import binascii
 import json
@@ -68,6 +69,8 @@ def create_cloud_app() -> FastAPI:
     from app.api.knowledge import router as knowledge
     from app.api.workspace import router as workspace
     from app.api.settings import router as settings_router
+    from app.api.analytics import router as analytics_router
+    from app.repositories.analytics import checkpoint
     from fastapi.middleware.cors import CORSMiddleware
     settings = Settings.from_env()
     settings.ensure_dirs()
@@ -92,8 +95,11 @@ def create_cloud_app() -> FastAPI:
     app.include_router(knowledge)
     app.include_router(workspace)
     app.include_router(settings_router)
+    app.include_router(analytics_router)
+    atexit.register(checkpoint, settings)
     app.add_middleware(PrefixMiddleware, prefix=settings.service_prefix,
                        username=os.getenv("CIC_SERVER_USERNAME", "admin"), password=os.getenv("CIC_SERVER_PASSWORD", ""))
     # 同域请求自然不受 CORS 限制，跨域列表由实际平台域名通过环境变量提供。
-    app.add_middleware(CORSMiddleware, allow_origins=settings.web_origins, allow_methods=["*"], allow_headers=["*"], allow_credentials=False)
+    app.add_middleware(CORSMiddleware, allow_origins=settings.web_origins, allow_methods=["*"], allow_headers=["*"], allow_credentials=False,
+                       expose_headers=["Content-Disposition"])
     return app
