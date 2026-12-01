@@ -1,5 +1,19 @@
 import { t, getLocale, uiMessage } from "./i18n";
-const API_BASE = (import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? "http://localhost:8000" : "")).replace(/\/$/, "");
+
+export function resolveApiBase(
+  pathname = typeof window === "undefined" ? "" : window.location.pathname,
+  configuredBase: string | undefined = import.meta.env.VITE_API_BASE,
+  dev = import.meta.env.DEV,
+) {
+  if (configuredBase) return configuredBase.replace(/\/+$/, "");
+  if (dev) return "http://localhost:8000";
+  const match = /^(.*?)\/static\/([A-Za-z]+)\//.exec(pathname);
+  if (!match) return "";
+  const parent = match[1] === "/static" ? "" : match[1];
+  return `${parent}/${match[2]}`;
+}
+
+const API_BASE = resolveApiBase();
 
 // 统一拼接部署前缀，下载链接也必须经过同一入口。
 export const apiUrl = (path: string) => `${API_BASE}/${path.replace(/^\//, "")}`;

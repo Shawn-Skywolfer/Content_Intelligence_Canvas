@@ -4,7 +4,7 @@
 
 ## 上传与平台配置
 
-上传外层完整的 `ContentWorkbench-14位时间戳.zip`，不要单独上传里面的 ZIP。根目录含 `front.zip` 和触发 Linux/K8s 链路的 `backend.zip`；前者为静态网页，后者为实际后端源码。服务名为 `ContentWorkbench`，无 WinOs 前缀。平台按自己的 Dockerfile 构建，无需另建 Windows 服务。
+上传外层完整的 `ContentIntelligenceCanvas-14位时间戳.zip`，不要单独上传里面的 ZIP。根目录含 `front.zip` 和触发 Linux/K8s 链路的 `backend.zip`；前者为静态网页，后者为实际后端源码。服务名为 `ContentIntelligenceCanvas`，无 WinOs 前缀。平台按自己的 Dockerfile 构建，无需另建 Windows 服务。
 
 backend.zip 根目录同时提供 requirement.txt、requirements.txt、requirements.lock.txt 和 manage.py，检测信号 requirement.txt 为单数。依赖清单引用锁文件。平台应使用 Python 3.11.4，运行 `python manage.py`，安装命令为 `pip install -r requirement.txt`。
 
@@ -12,11 +12,12 @@ backend.zip 根目录同时提供 requirement.txt、requirements.txt、requireme
 
 | 变量 | 值或含义 |
 |---|---|
-| SERVICE_PREFIX | `/ContentWorkbench`，与前端构建前缀和 Ingress 一致 |
+| SERVICE_PREFIX | `/ContentIntelligenceCanvas`，与前端构建前缀和 Ingress 一致 |
 | HOST | `0.0.0.0` |
 | PORT | 平台分配的服务端口，未设置默认 8000 |
 | DATA_DIR | **必须指向 PVC 挂载目录**，例如 `/data/content-workbench`；未设置兼容默认 `data/`，生产环境不能使用临时容器目录 |
-| CORS_ORIGINS | 实际访问域名（仅协议、主机和端口，不带服务路径）；多个用逗号分隔。平台域名尚未提供，不能在包中猜写；同域同源访问不依赖跨域放行 |
+| CORS_ORIGINS | 实际访问域名（仅协议、主机和端口，不带服务路径）；多个用逗号分隔。默认包含 `http://localhost:5173`、`https://digitalpower.beta.huawei.com` 和 `https://chn.threecloud.mirror.huawei.com`，也可用 `CIC_WEB_ORIGIN` 覆盖 |
+| CIC_STRICT_PREFIX | 可选；设为 `1` 时拒绝未带服务前缀的普通业务请求，默认放行以兼容网关剥离前缀 |
 | CIC_SERVER_PASSWORD | 可选的工作台 Basic 登录密码，通过平台环境变量配置；不设置时依靠平台已有身份与访问控制 |
 | CIC_SERVER_USERNAME | 开启工作台登录后的用户名，默认 admin |
 | CIC_INITIAL_USAGE_BASE | 可选的前期用户使用基数，非负整数且不超过 10000000，仅首次建统计库时生效 |
@@ -30,11 +31,11 @@ backend.zip 根目录同时提供 requirement.txt、requirements.txt、requireme
 
 ## 路径与健康检查
 
-网页使用相对资源路径。API 及下载链接都通过统一封装加 `/ContentWorkbench` 前缀。Ingress 保留服务前缀转发后端，由后端中间件剥离，并设置 root_path。业务接口不要在 Ingress 再剥一次前缀。
+线上入口为 `https://digitalpower.beta.huawei.com/static/ContentIntelligenceCanvas/index.html`。网页不包含 `<base>` 标签，JS、CSS 等资源使用 `./assets/...`，因此实际请求位于 `/static/ContentIntelligenceCanvas/assets/...`。API 及下载链接通过统一封装加 `/ContentIntelligenceCanvas` 前缀；未显式设置 `VITE_API_BASE` 时，前端也可从 `/static/ContentIntelligenceCanvas/` 入口自动识别前缀。
 
-`GET /ContentWorkbench/api/health` 无需登录，返回 `200 {"status":"ok"}`。为兼容平台本地探针，`/api/health` 和任意以 `/api/health`、`/healthz` 结尾的探针路径同样返回 200；**健康接口是前缀严格检查的例外**。普通业务接口 `/api/projects` 必须返回 404；带前缀的 `/ContentWorkbench/api/projects` 才会进入路由（如启用应用鉴权，先返回 401）。探针不访问数据库或模型。
+后端默认兼容两种网关转发方式：收到 `/ContentIntelligenceCanvas/api/...` 时剥离前缀并设置 `root_path`；网关已经剥离前缀、直接转发 `/api/...` 时也正常进入业务路由。设置 `CIC_STRICT_PREFIX=1` 可关闭第二种兼容行为，此时裸 `/api/projects` 返回 `404 {"error":"请求缺少部署服务前缀"}`，带前缀路径不受影响。
 
-指导书一处要求裸 `/api/health` 返回 200，另一处对照检查要求其返回 404；本实现优先满足统一健康检查要求，使用普通业务接口验证前缀隔离。
+`GET` 或 `HEAD` 的 `/ContentIntelligenceCanvas/api/health` 无需登录，返回 `200 {"status":"ok"}`。为兼容平台本地探针，`/api/health` 和任意去尾部斜杠后以 `/api/health`、`/healthz` 结尾的探针路径同样返回 200；**健康接口始终是前缀严格检查的例外**。探针不访问数据库或模型。`/api/usage` 与 `/api/analytics` 响应包含 `Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`，避免敏感统计被缓存或错误解析。
 
 ## 持久化与使用
 

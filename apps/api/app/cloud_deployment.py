@@ -33,23 +33,25 @@ class CloudJSONResponse(JSONResponse):
 
 
 class PrefixMiddleware:
-    def __init__(self, app, prefix: str, username: str = "admin", password: str = ""):
+    def __init__(self, app, prefix: str, username: str = "admin", password: str = "", strict_prefix: bool | None = None):
         self.app, self.prefix, self.username, self.password = app, prefix, username, password
+        self.strict_prefix = os.getenv("CIC_STRICT_PREFIX") == "1" if strict_prefix is None else strict_prefix
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path = scope["path"]
         # 探针不读取数据库、不要求身份，兼容平台历史探活地址。
-        if path.endswith("/api/health") or path.endswith("/healthz"):
+        if scope["method"] in {"GET", "HEAD"} and (path.rstrip("/").endswith("/api/health") or path.rstrip("/").endswith("/healthz")):
             return await JSONResponse({"status": "ok"})(scope, receive, send)
         if self.prefix:
-            if not (path == self.prefix or path.startswith(self.prefix + "/")):
+            if path == self.prefix or path.startswith(self.prefix + "/"):
+                scope = dict(scope)
+                scope["path"] = path[len(self.prefix):] or "/"
+                scope["raw_path"] = scope["path"].encode("utf-8")
+                scope["root_path"] = scope.get("root_path", "") + self.prefix
+            elif self.strict_prefix:
                 return await JSONResponse({"error": "请求缺少部署服务前缀"}, status_code=404)(scope, receive, send)
-            scope = dict(scope)
-            scope["path"] = path[len(self.prefix):] or "/"
-            scope["raw_path"] = scope["path"].encode("utf-8")
-            scope["root_path"] = scope.get("root_path", "") + self.prefix
         if self.password:
             valid = False
             try:
@@ -65,6 +67,27 @@ class PrefixMiddleware:
         await self.app(scope, receive, send)
 
 
+class SecurityHeadersMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+        protected = any(path == route or path.startswith(route + "/") for route in ("/api/usage", "/api/analytics"))
+
+        async def send_with_headers(message):
+            if protected and message["type"] == "http.response.start":
+                message = dict(message)
+                headers = list(message.get("headers", []))
+                headers.extend(((b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff")))
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 def create_cloud_app() -> FastAPI:
     from app.api.knowledge import router as knowledge
     from app.api.workspace import router as workspace
@@ -74,7 +97,7 @@ def create_cloud_app() -> FastAPI:
     from fastapi.middleware.cors import CORSMiddleware
     settings = Settings.from_env()
     settings.ensure_dirs()
-    app = FastAPI(title="内容智能工作台", version="0.3.29-cloud.1", default_response_class=CloudJSONResponse,
+    app = FastAPI(title="内容智能工作台", version="0.3.34-cloud", default_response_class=CloudJSONResponse,
                   docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.exception_handler(HTTPException)
@@ -97,6 +120,7 @@ def create_cloud_app() -> FastAPI:
     app.include_router(settings_router)
     app.include_router(analytics_router)
     atexit.register(checkpoint, settings)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(PrefixMiddleware, prefix=settings.service_prefix,
                        username=os.getenv("CIC_SERVER_USERNAME", "admin"), password=os.getenv("CIC_SERVER_PASSWORD", ""))
     # 同域请求自然不受 CORS 限制，跨域列表由实际平台域名通过环境变量提供。

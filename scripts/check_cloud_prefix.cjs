@@ -1,4 +1,4 @@
-// 用实际浏览器验证带前缀网页、资源、业务请求以及白板初始化。
+// 用实际浏览器验证静态入口、带前缀 API、白板与使用量徽章。
 const { chromium } = require(process.env.CIC_PLAYWRIGHT_MODULE || '../apps/web/node_modules/playwright');
 const http = require('node:http');
 const fs = require('node:fs');
@@ -8,8 +8,11 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-browser-'));
-const prefix = '/ContentWorkbench';
+const prefix = '/ContentIntelligenceCanvas';
+const staticPrefix = `/static${prefix}`;
+const dist = path.join(root, 'apps/web/dist');
 let child, gateway, browser;
+const errors=[], requests=[], failedResponses=[];
 (async () => {
   const portProbe = http.createServer();
   await new Promise(resolve => portProbe.listen(0, '127.0.0.1', resolve));
@@ -17,7 +20,7 @@ let child, gateway, browser;
   await new Promise(resolve => portProbe.close(resolve));
   const backend = `http://127.0.0.1:${backendPort}`;
   child = spawn(process.env.CIC_E2E_PYTHON || 'python', ['-m', 'uvicorn', 'app.cloud_deployment:create_cloud_app', '--factory', '--host', '127.0.0.1', '--port', String(backendPort)], {
-    cwd: path.join(root, 'apps/api'), env: {...process.env, DATA_DIR: path.join(temporary, 'data'), SERVICE_PREFIX: prefix, CIC_SERVER_MODE: 'cloud', CIC_SERVER_PASSWORD: ''}, stdio: 'ignore',
+    cwd: path.join(root, 'apps/api'), env: {...process.env, DATA_DIR: path.join(temporary, 'data'), SERVICE_PREFIX: prefix, CIC_SERVER_MODE: 'cloud', CIC_SERVER_PASSWORD: '', CIC_STRICT_PREFIX: '0'}, stdio: 'ignore',
   });
   let ready = false;
   for (let i=0;i<120;i++) {
@@ -30,39 +33,51 @@ let child, gateway, browser;
   gateway = http.createServer(async (req,res) => {
     try {
       const pathname = new URL(req.url, 'http://local').pathname;
+      if (pathname === '/favicon.ico') {res.writeHead(204);return res.end();}
       if (pathname.startsWith(prefix + '/api/')) {
         const chunks=[]; for await(const chunk of req) chunks.push(chunk);
         const response = await fetch(backend + req.url, {method:req.method, headers:{'Content-Type':req.headers['content-type'] || 'application/json'}, ...(chunks.length ? {body:Buffer.concat(chunks)} : {})});
         res.writeHead(response.status, {'Content-Type':response.headers.get('content-type') || 'application/json'});
         return res.end(Buffer.from(await response.arrayBuffer()));
       }
-      let relative = pathname.slice(prefix.length).replace(/^\//,'');
-      if (!relative) relative = 'index.html';
-      const filename = path.resolve(root, 'apps/web/dist', relative);
-      if (!pathname.startsWith(prefix) || !filename.startsWith(path.join(root,'apps/web/dist')+path.sep)) {res.writeHead(404);return res.end();}
-      res.writeHead(200,{'Content-Type':filename.endsWith('.js')?'application/javascript':filename.endsWith('.css')?'text/css':'text/html; charset=utf-8'});
+      let relative;
+      if (pathname === prefix || pathname === prefix + '/') relative = 'index.html';
+      else if (pathname.startsWith(prefix + '/')) relative = pathname.slice(prefix.length + 1);
+      else if (pathname === staticPrefix || pathname === staticPrefix + '/') relative = 'index.html';
+      else if (pathname.startsWith(staticPrefix + '/')) relative = pathname.slice(staticPrefix.length + 1);
+      const filename = relative ? path.resolve(dist, relative) : dist;
+      if (!relative || !filename.startsWith(dist + path.sep) || !fs.statSync(filename).isFile()) {res.writeHead(404);return res.end();}
+      const contentType = filename.endsWith('.js') ? 'application/javascript' : filename.endsWith('.css') ? 'text/css' : filename.endsWith('.svg') ? 'image/svg+xml' : 'text/html; charset=utf-8';
+      res.writeHead(200,{'Content-Type':contentType});
       res.end(fs.readFileSync(filename));
     } catch(error) {res.writeHead(500);res.end(String(error));}
   });
   await new Promise(resolve => gateway.listen(0,'127.0.0.1',resolve));
   const origin = `http://127.0.0.1:${gateway.address().port}`;
-  browser = await chromium.launch({headless:true,args:['--no-sandbox']});
+  browser = await chromium.launch({headless:true,args:['--no-sandbox'],...(process.env.CIC_CHROMIUM_EXECUTABLE ? {executablePath:process.env.CIC_CHROMIUM_EXECUTABLE} : {})});
   const page = await browser.newPage({viewport:{width:1440,height:1000}});
-  const errors=[], requests=[];
   page.on('pageerror', error=>errors.push(String(error)));
+  page.on('console', message=>{if(message.type()==='error') errors.push(message.text());});
   page.on('request', request=>requests.push(new URL(request.url()).pathname));
-  for (const suffix of ['', '/']) {
-    await page.goto(origin+prefix+suffix);
+  page.on('response', response=>{if(response.status()>=400) failedResponses.push(`${response.status()} ${new URL(response.url()).pathname}`);});
+  for (const entry of [staticPrefix + '/index.html', prefix + '/']) {
+    await page.goto(origin+entry);
     await page.locator('.project-card-main').filter({hasText:'云端前缀验收'}).first().waitFor();
+    await page.locator('.sidebar-usage-badge').waitFor();
+    await page.waitForFunction(()=>!document.querySelector('.sidebar-usage-badge')?.textContent?.includes('—'));
   }
   await page.locator('.project-card-main').filter({hasText:'云端前缀验收'}).first().click();
   await page.locator('.react-flow__node').first().waitFor();
-  assert(requests.some(url=>url.startsWith(prefix+'/assets/')));
-  assert(requests.some(url=>url.startsWith(prefix+'/api/projects')));
-  assert(!requests.some(url=>url.startsWith('/api/')||url.startsWith('/assets/')));
+  const assets=requests.filter(url=>url.includes('/assets/'));
+  const apis=requests.filter(url=>url.includes('/api/'));
+  assert(assets.some(url=>url.startsWith(staticPrefix+'/assets/')));
+  assert(assets.some(url=>url.startsWith(prefix+'/assets/')));
+  assert(assets.every(url=>url.startsWith(staticPrefix+'/assets/')||url.startsWith(prefix+'/assets/')));
+  assert(apis.some(url=>url.startsWith(prefix+'/api/projects')));
+  assert(apis.every(url=>url.startsWith(prefix+'/api/')));
   assert.equal(errors.length,0,errors.join('\n'));
-  console.log(JSON.stringify({prefix, browser:'Chromium', trailing_slash:'通过', api_prefix:'通过', relative_assets:'通过', canvas:'通过', nodes:await page.locator('.react-flow__node').count()}));
-})().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{
+  console.log(JSON.stringify({prefix, static_entry:'通过', service_entry:'通过', browser:'Chromium', api_prefix:'通过', relative_assets:'通过', canvas:'通过', usage_badge:'通过', page_errors:0, nodes:await page.locator('.react-flow__node').count()}));
+})().catch(error=>{console.error(error);console.error(JSON.stringify({errors,requests,failedResponses}));process.exitCode=1;}).finally(async()=>{
   if(browser) await browser.close();
   if(gateway) await new Promise(resolve=>gateway.close(resolve));
   if(child) child.kill();

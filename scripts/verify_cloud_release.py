@@ -28,13 +28,16 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
     assert (backend / "requirement.txt").read_bytes() == (backend / "requirements.txt").read_bytes()
     assert not any(p.suffix in {".db", ".sqlite", ".log"} or p.name.lower() == "dockerfile" for p in backend.rglob("*") if p.is_file())
     html = (root / "front/index.html").read_text(encoding="utf-8")
-    for asset in re.findall(r'(?:src|href)="(\./assets/[^"]+)"', html):
+    assert not re.search(r"<base\s", html, re.IGNORECASE)
+    assets = re.findall(r'(?:src|href)="([^"]+)"', html)
+    assert assets and all(asset.startswith("./assets/") for asset in assets)
+    for asset in assets:
         assert (root / "front" / asset).is_file()
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0)); port = probe.getsockname()[1]
     prefix = manifest["service_prefix"]
     env = {**os.environ, "HOST": "127.0.0.1", "PORT": str(port), "DATA_DIR": str(root / "persistent"), "SERVICE_PREFIX": prefix,
-           "CORS_ORIGINS": "https://platform.example", "CIC_SERVER_PASSWORD": "acceptance-password"}
+           "CORS_ORIGINS": "https://platform.example", "CIC_SERVER_PASSWORD": "acceptance-password", "CIC_STRICT_PREFIX": "0"}
     env.pop("PYTHONPATH", None)
     auth = "Basic " + base64.b64encode(b"admin:acceptance-password").decode()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -64,8 +67,11 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
             if not attempt:
                 assert not (root / "persistent/app.db").exists()
                 assert not (root / "persistent/usage_analytics.db").exists()
-            assert request("/api/projects")[0] == 404
+            assert request("/api/projects", authenticated=False)[0] == 401
             assert request(prefix + "/api/projects", authenticated=False)[0] == 401
+            assert request("/api/projects")[0] == 200
+            assert request(prefix + "/api/projects")[0] == 200
+            assert request("/api/health/", authenticated=False)[0] == 200
             assert request(prefix + "/api/missing")[0] == 404
             assert "error" in json.loads(request(prefix + "/api/missing")[1])
             cors = request(prefix + "/api/projects", method="OPTIONS", authenticated=False,
@@ -103,12 +109,29 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
             else:
                 assert json.loads(request(prefix + "/api/projects")[1])[0]["id"] == project["id"]
                 assert json.loads(request(prefix + "/api/knowledge-sources")[1])
-                summary = json.loads(request(prefix + "/api/usage/summary")[1])
-                assert summary["counted_uses"] == 1 and summary["total_uses"] == 1
+                status, data, response_headers = request(prefix + "/api/usage/summary")
+                summary = json.loads(data)
+                assert status == 200 and summary["counted_uses"] == 1 and summary["total_uses"] == 1
+                assert response_headers["cache-control"] == "no-store"
+                assert response_headers["x-content-type-options"] == "nosniff"
             process.terminate(); process.wait(timeout=15); process = None
+        env["CIC_STRICT_PREFIX"] = "1"
+        process = subprocess.Popen([sys.executable, str(backend / "manage.py")], cwd=backend, env=env, stdout=log, stderr=log)
+        for _ in range(120):
+            if process.poll() is not None: raise RuntimeError("严格前缀服务提前退出")
+            try:
+                if request(prefix + "/api/health", authenticated=False)[0] == 200: break
+            except OSError: pass
+            time.sleep(.25)
+        else: raise RuntimeError("严格前缀服务启动超时")
+        assert request("/api/health", authenticated=False)[0] == 200
+        assert request("/api/projects")[0] == 404
+        assert request(prefix + "/api/projects", authenticated=False)[0] == 401
+        process.terminate(); process.wait(timeout=15); process = None
         print(json.dumps({"package": package.name, "bytes": package.stat().st_size, "python": sys.version.split()[0],
-                          "prefix_health": "通过", "authentication": "通过", "project_canvas": "通过", "wiki_zip": "通过",
-                          "usage_analytics": "通过", "restart_persistence": "通过", "relative_assets": "通过"}, ensure_ascii=False))
+                          "prefix_health": "通过", "dual_prefix": "通过", "strict_prefix": "通过", "authentication": "通过",
+                          "project_canvas": "通过", "wiki_zip": "通过", "usage_analytics": "通过", "security_headers": "通过",
+                          "restart_persistence": "通过", "relative_assets": "通过", "no_base_tag": "通过"}, ensure_ascii=False))
     except Exception:
         log.flush(); print((root / "acceptance.log").read_text(encoding="utf-8"), file=sys.stderr)
         raise

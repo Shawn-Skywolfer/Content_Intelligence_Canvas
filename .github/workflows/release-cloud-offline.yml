@@ -7,11 +7,11 @@ on:
       tag:
         description: 'Release tag name'
         required: true
-        default: 'v0.3.33-cloud.2'
+        default: 'v0.3.34-cloud.2'
       title:
         description: 'Release title'
         required: true
-        default: '内容智能工作台 Linux 离线依赖版 v0.3.33-cloud.2'
+        default: '内容智能工作台 Linux 离线依赖版 v0.3.34-cloud.2'
 permissions:
   contents: write
 concurrency:
@@ -31,7 +31,7 @@ jobs:
       - name: 构建前端并验证
         working-directory: apps/web
         env:
-          VITE_API_BASE: /ContentWorkbench
+          VITE_API_BASE: /ContentIntelligenceCanvas
         run: |
           python ../../scripts/prepare_public_ci_lock.py
           npm ci
@@ -41,7 +41,7 @@ jobs:
         run: |
           python -m pip download --only-binary=:all: -r packaging/cloud/requirements.lock.txt --dest /tmp/cic-wheelhouse
           python scripts/build_cloud_release.py --wheelhouse /tmp/cic-wheelhouse --output release-artifacts
-          PACKAGE=$(find release-artifacts -maxdepth 1 -name 'ContentWorkbench-*.zip')
+          PACKAGE=$(find release-artifacts -maxdepth 1 -name 'ContentIntelligenceCanvas-*.zip')
           echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
           sha256sum "$PACKAGE"
       - name: 断开外网后从实际发布包安装并验收
@@ -50,7 +50,7 @@ jobs:
       - name: 发布全新离线依赖版
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || 'v0.3.33-cloud.2' }}
-          RELEASE_TITLE: ${{ inputs.title || '内容智能工作台 Linux 离线依赖版 v0.3.33-cloud.2' }}
+          RELEASE_TAG: ${{ inputs.tag || 'v0.3.34-cloud.2' }}
+          RELEASE_TITLE: ${{ inputs.title || '内容智能工作台 Linux 离线依赖版 v0.3.34-cloud.2' }}
         run: |
           gh release create "$RELEASE_TAG" "$PACKAGE" --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file packaging/cloud/OFFLINE.md

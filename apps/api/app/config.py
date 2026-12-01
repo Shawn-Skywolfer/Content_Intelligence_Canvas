@@ -27,7 +27,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
     data_dir: Path = Field(default=Path("data"), validation_alias=AliasChoices("DATA_DIR", "CIC_DATA_DIR"))
-    web_origin: str = Field(default="http://localhost:5173", validation_alias=AliasChoices("CORS_ORIGINS", "CIC_WEB_ORIGIN"))
+    web_origin: str = Field(default="http://localhost:5173,https://digitalpower.beta.huawei.com,https://chn.threecloud.mirror.huawei.com", validation_alias=AliasChoices("CORS_ORIGINS", "CIC_WEB_ORIGIN"))
     service_prefix: str = Field(default="", validation_alias=AliasChoices("SERVICE_PREFIX", "API_BASE", "SERVER_SERVICE_NAME"))
     initial_usage_base: str = Field(default="0", validation_alias=AliasChoices("CIC_INITIAL_USAGE_BASE", "INITIAL_USAGE_BASE"))
     analytics_admin_username: str = Field(default="Admin", validation_alias=AliasChoices("CIC_ANALYTICS_ADMIN_USER"))
