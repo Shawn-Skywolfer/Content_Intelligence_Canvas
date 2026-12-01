@@ -21,14 +21,14 @@ describe("统一接口与导出路径", () => {
   });
 
   it("从平台静态入口提取云端服务前缀", () => {
-    expect(resolveApiBase("/static/ContentIntelligenceCanvas/index.html", undefined, false)).toBe("/ContentIntelligenceCanvas");
-    expect(resolveApiBase("/gateway/static/ContentIntelligenceCanvas/index.html", undefined, false)).toBe("/gateway/ContentIntelligenceCanvas");
+    expect(resolveApiBase("/static/ContentIntelligenceCanvas/index.html", "", false)).toBe("/ContentIntelligenceCanvas");
+    expect(resolveApiBase("/gateway/static/ContentIntelligenceCanvas/index.html", "", false)).toBe("/gateway/ContentIntelligenceCanvas");
   });
 
   it("优先使用显式前缀并在开发模式回退本地服务", () => {
     expect(resolveApiBase("/static/ContentIntelligenceCanvas/index.html", "/CustomService/", false)).toBe("/CustomService");
-    expect(resolveApiBase("/", undefined, true)).toBe("http://localhost:8000");
-    expect(resolveApiBase("/", undefined, false)).toBe("");
+    expect(resolveApiBase("/", "", true)).toBe("http://localhost:8000");
+    expect(resolveApiBase("/", "", false)).toBe("");
     expect(resolveApiBase("/static/ContentIntelligenceCanvas/index.html", "/ContentIntelligenceCanvas", false)).not.toBe("");
   });
 });
