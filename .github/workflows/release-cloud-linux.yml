@@ -3,6 +3,15 @@ on:
   push:
     branches: [release/cloud-v0.3.29]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name'
+        required: true
+        default: 'v0.3.33-cloud.1'
+      title:
+        description: 'Release title'
+        required: true
+        default: '内容智能工作台 Linux/K8s 规范源码版 v0.3.33-cloud.1'
 permissions:
   contents: write
 concurrency:
@@ -51,5 +60,7 @@ jobs:
       - name: 发布全新云端发行版
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || 'v0.3.33-cloud.1' }}
+          RELEASE_TITLE: ${{ inputs.title || '内容智能工作台 Linux/K8s 规范源码版 v0.3.33-cloud.1' }}
         run: |
-          gh release create v0.3.29-cloud.1 "$PACKAGE" --target "$GITHUB_SHA" --title '内容智能工作台 Linux/K8s 规范源码版' --notes-file packaging/cloud/DEPLOYMENT.md
+          gh release create "$RELEASE_TAG" "$PACKAGE" --target "$GITHUB_SHA" --title "$RELEASE_TITLE" --notes-file packaging/cloud/DEPLOYMENT.md
