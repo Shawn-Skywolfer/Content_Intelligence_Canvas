@@ -96,7 +96,49 @@ export type DeepSeekWebConfig = {
 export type WebTestJob = { failure?: WebFailure; job_id: string; status: "running" | "completed" | "failed"; phase: string; elapsed_seconds: number; events: { at: number; detail: string }[]; result: { context?: { page_count: number; content_chars: number; items: { title: string; url: string; content_chars: number; content_source: string; preview: string }[]; failed_pages: { url: string; error: string }[] }; search?: { http_status: number; latency_ms: number; route: string; query: string; result_count: number; items: { title: string; url: string; excerpt: string }[] }; fetch?: { http_status: number; latency_ms: number; route: string; content_chars: number; title: string; url: string; preview: string } }; error?: string | null };
 export type McpSearchConfig = { name: string; url: string; tool_name: string; enabled: boolean; has_api_key: boolean; api_key?: string; network_mode: NetworkMode; proxy_url: string; proxy_username: string; proxy_password?: string; has_proxy_password: boolean };
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export type UsageSummary = {
+  total_uses: number; base_count: number; counted_uses: number; generated_at: string;
+};
+type AnalyticsPeriod = {
+  uses: number; unique_visitors: number; tab_sessions: number; button_clicks: number; day_rollovers: number;
+};
+type AnalyticsDistribution = Record<string, number>;
+export type AnalyticsStats = {
+  totals: UsageSummary & {
+    today_uses: number; dau: number; wau: number; mau: number;
+    unique_visitors: number; total_tab_sessions: number; dau_mau_ratio: number;
+  };
+  periods: Record<"today" | "last_7_days" | "last_30_days", AnalyticsPeriod>;
+  daily: Array<{ date: string; uses: number; dau: number; tab_sessions: number; button_clicks: number; day_rollovers: number }>;
+  monthly: Array<{ month: string; uses: number; mau: number; tab_sessions: number }>;
+  distribution: Record<"locale" | "visitor_locale" | "browser_locale" | "trigger_action" | "view_name" | "client_type" | "trigger_kind", AnalyticsDistribution>;
+};
+export type UsageTrigger = "button_click" | "day_rollover_visible";
+export type AnalyticsRecordFilters = { page?: number; page_size?: number; locale?: string; trigger_kind?: string; view_name?: string };
+export type AnalyticsRecordPage = {
+  page: number; page_size: number; total: number;
+  items: Array<{
+    event_id: string; visitor_id: string; tab_session_id: string; bucket_date: string;
+    trigger_kind: UsageTrigger; trigger_action: string | null; view_name: string | null;
+    locale: string | null; client_type: string | null; created_at: string;
+  }>;
+};
+export type AnalyticsSettings = {
+  base_count: number; using_default_password: boolean; managed_by_env: boolean;
+  recent_audit: Array<{ id: number; key: string; old_value: string | null; new_value: string | null; reason: string; actor: string; created_at: string }>;
+};
+export type AnalyticsStorage = {
+  data_dir: string; database_path: string; wal_mode: string; file_size_bytes: number; db_created_at: string | null;
+};
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(apiUrl(path), {
     ...init,
     headers: { "Accept-Language": getLocale(), "Content-Type": "application/json", ...init?.headers },
@@ -105,8 +147,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const raw = await response.text();
     let message = raw || t("请求失败（{0}）", response.status);
     try { const data = JSON.parse(raw); message = formatApiError(data.error ?? data.detail ?? data.message ?? data); } catch { /* 保留原始错误 */ }
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
+  return response;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requestResponse(path, init);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
@@ -133,7 +180,43 @@ export function formatApiError(value: unknown): string {
 
 export const downloadUrl = apiUrl;
 
+const ADMIN_API = "/api/analytics/admin";
+const adminHeaders = (token: string) => ({ "X-Admin-Token": token });
+
+function adminRequest<T>(path: string, token: string, method = "GET", payload?: unknown) {
+  return request<T>(`${ADMIN_API}${path}`, {
+    method, headers: adminHeaders(token), body: payload === undefined ? undefined : JSON.stringify(payload),
+  });
+}
+
+async function adminDownload(path: string, token: string) {
+  const response = await requestResponse(`${ADMIN_API}${path}`, { headers: adminHeaders(token) });
+  return response.blob();
+}
+
 export const api = {
+  usageSummary: () => request<UsageSummary>("/api/usage/summary"),
+  adminLogin: (username: string, password: string) =>
+    request<{ token: string }>(`${ADMIN_API}/login`, { method: "POST", body: JSON.stringify({ username, password }) }),
+  adminStats: (token: string, days: number, months: number) =>
+    adminRequest<AnalyticsStats>(`/stats?days=${days}&months=${months}`, token),
+  adminRecords: (token: string, params: AnalyticsRecordFilters) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    return adminRequest<AnalyticsRecordPage>(`/records?${query}`, token);
+  },
+  adminSettings: (token: string) => adminRequest<AnalyticsSettings>("/settings", token),
+  adminUpdateBase: (token: string, base_count: number, reason: string) =>
+    adminRequest<{ ok: boolean; base_count: number; total_uses: number }>("/settings/base", token, "PUT", { base_count, reason }),
+  adminChangePassword: (token: string, old_password: string, new_password: string) =>
+    adminRequest<{ ok: boolean; token?: string }>("/password", token, "POST", { current_password: old_password, new_password }),
+  adminStorage: (token: string) => adminRequest<AnalyticsStorage>("/storage", token),
+  adminExportCsv: (token: string) => adminDownload("/export/events.csv", token),
+  adminExportBackup: (token: string) => adminDownload("/export/backup.json", token),
+  adminImportBackup: (token: string, payload: unknown, applyBase: boolean) =>
+    adminRequest<{ ok: boolean }>(`/import/backup.json?apply_base=${applyBase ? "1" : "0"}`, token, "POST", payload),
   wikiOriginal: (ref: Evidence) => request<WikiOriginal>("/api/knowledge/original", { method: "POST", body: JSON.stringify({ chunk_id: ref.chunk_id || "", source_id: ref.source_id || null, path: ref.path || "" }) }),
   getGlobalNetwork: () => request<GlobalNetworkConfig>("/api/settings/network"),
   saveGlobalNetwork: (config: GlobalNetworkConfig) => request<GlobalNetworkConfig>("/api/settings/network", { method: "PUT", body: JSON.stringify(config) }),

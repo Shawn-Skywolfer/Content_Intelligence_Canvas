@@ -29,6 +29,12 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=Path("data"), validation_alias=AliasChoices("DATA_DIR", "CIC_DATA_DIR"))
     web_origin: str = Field(default="http://localhost:5173", validation_alias=AliasChoices("CORS_ORIGINS", "CIC_WEB_ORIGIN"))
     service_prefix: str = Field(default="", validation_alias=AliasChoices("SERVICE_PREFIX", "API_BASE", "SERVER_SERVICE_NAME"))
+    initial_usage_base: str = Field(default="0", validation_alias=AliasChoices("CIC_INITIAL_USAGE_BASE", "INITIAL_USAGE_BASE"))
+    analytics_admin_username: str = Field(default="Admin", validation_alias=AliasChoices("CIC_ANALYTICS_ADMIN_USER"))
+    analytics_admin_password: str | None = Field(default=None, validation_alias=AliasChoices("CIC_ANALYTICS_ADMIN_PASS"))
+    analytics_token_secret: str | None = Field(default=None, validation_alias=AliasChoices("CIC_ANALYTICS_TOKEN_SECRET"))
+    analytics_token_ttl_minutes: int = Field(default=480, validation_alias=AliasChoices("CIC_ANALYTICS_TOKEN_TTL_MINUTES"), gt=0, le=10080)
+    stats_tz_offset_minutes: int = Field(default=480, validation_alias=AliasChoices("CIC_STATS_TZ_OFFSET_MINUTES"), ge=-840, le=840)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
 
     @field_validator("data_dir")
@@ -52,6 +58,22 @@ class Settings(BaseSettings):
     @property
     def uploaded_wikis_dir(self) -> Path:
         return self.data_dir / "uploads" / "wiki"
+
+    @property
+    def analytics_db_path(self) -> Path:
+        return self.data_dir / "usage_analytics.db"
+
+    @property
+    def analytics_token_secret_path(self) -> Path:
+        return self.data_dir / "run" / "analytics_token_secret"
+
+    @property
+    def parsed_initial_usage_base(self) -> int:
+        try:
+            value = int(self.initial_usage_base.strip())
+        except (TypeError, ValueError):
+            return 0
+        return value if 0 <= value <= 10_000_000 else 0
 
     def ensure_dirs(self) -> None:
         for child in ("", "uploads", "logs", "run"):

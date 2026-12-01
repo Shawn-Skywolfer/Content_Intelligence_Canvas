@@ -24,6 +24,7 @@ def test_cloud_prefix_health_login_errors_and_persistent_data(tmp_path, monkeypa
             response = client.get(route)
             assert response.status_code == 200 and response.json() == {"status": "ok"}
         assert not (tmp_path / "persistent/app.db").exists()
+        assert not (tmp_path / "persistent/usage_analytics.db").exists()
         assert client.get("/api/projects").status_code == 404
         assert client.get("/ContentWorkbench/api/projects").status_code == 401
         client.auth = ("admin", "test-cloud-password")

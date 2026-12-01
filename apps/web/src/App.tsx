@@ -1,5 +1,5 @@
 import InfoTip from "./InfoTip";
-import { t, labels, useLocale, getLocale, setLocale, uiMessage } from "./i18n";
+import { t, labels, useLocale, getLocale, setLocale, uiMessage, type Locale } from "./i18n";
 import { Component, ErrorInfo, FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useRef, useState } from "react";
 import MarkdownContent from "./MarkdownContent";
 import { cleanSourcePath } from "./sourcePath";
@@ -7,6 +7,8 @@ import CanvasView from "./CanvasView";
 import AssetView from "./AssetView";
 import GlobalNetworkSettings from "./GlobalNetworkSettings";
 import DeepSeekWebSettings from "./DeepSeekWebSettings";
+import AdminDashboard from "./AdminDashboard";
+import { installUsageTracker, isAdminHash, syncUsageLocale } from "./usage";
 import {
   api, CanvasData, CanvasEdge, CanvasNode, ContentAsset, ContentFormat,
   Project, Provider, ResearchJob, ResearchRun, Source, McpSearchConfig, RefreshJob,
@@ -79,8 +81,54 @@ function MarkdownText({ text }: { text: string }) {
 }
 
 export default function App() {
+  const [admin, setAdmin] = useState(() => isAdminHash(window.location.hash));
+  const [visitedWorkspace, setVisitedWorkspace] = useState(!admin);
+
+  useEffect(() => {
+    function updateRoute() {
+      const next = isAdminHash(window.location.hash);
+      setAdmin(next);
+      if (!next) setVisitedWorkspace(true);
+    }
+    window.addEventListener("hashchange", updateRoute);
+    return () => window.removeEventListener("hashchange", updateRoute);
+  }, []);
+
+  function changeLocale(next: Locale) {
+    setLocale(next);
+    syncUsageLocale(next);
+  }
+
+  return <>
+    {visitedWorkspace && <div hidden={admin}><Workbench visible={!admin} onLocaleChange={changeLocale} /></div>}
+    {admin && <AdminDashboard onLocaleChange={changeLocale} onReturn={() => { window.location.hash = ""; }} />}
+  </>;
+}
+
+function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChange: (locale: Locale) => void }) {
   const locale = useLocale();
   const [view, setView] = useState<View>("home");
+  const currentView = useRef(view);
+  currentView.current = view;
+  const healthPhase = useRef("");
+  const [usageTotal, setUsageTotal] = useState<number | null>(null);
+  const usageRevision = useRef(0);
+
+  useEffect(() => installUsageTracker(() => currentView.current, (total) => {
+    usageRevision.current += 1;
+    setUsageTotal(total);
+  }, () => healthPhase.current), []);
+  useEffect(() => {
+    if (!visible) return;
+    let current = true;
+    const revision = usageRevision.current;
+    api.usageSummary().then((summary) => {
+      if (current && usageRevision.current === revision && typeof summary?.total_uses === "number") {
+        setUsageTotal(summary.total_uses);
+      }
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [visible]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try { const saved = window.localStorage.getItem("cic.sidebar.collapsed"); return saved === null ? window.innerWidth <= 930 : saved === "true"; }
     catch { return false; }
@@ -112,7 +160,8 @@ export default function App() {
 
   useEffect(() => {
     Promise.all([api.health(), api.listProjects(), api.listSources()])
-      .then(([, projectItems, sourceItems]) => {
+      .then(([health, projectItems, sourceItems]) => {
+        healthPhase.current = health.phase ?? "";
         setProjects(projectItems);
         setSources(sourceItems);
         const active = projectItems.find((item) => item.status !== "archived");
@@ -257,9 +306,9 @@ export default function App() {
 
   return <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
     <aside className="sidebar" id="global-sidebar">
-      <div className="sidebar-tools"><label className="language-switch"><span aria-hidden="true">◎</span><select aria-label="Language / 界面语言" value={locale} onChange={(event) => setLocale(event.target.value as "en" | "zh-CN")}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label><button type="button" className="sidebar-toggle" aria-label={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} title={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed((value) => !value)}><span aria-hidden="true">{sidebarCollapsed ? "»" : "«"}</span></button></div>
+      <div className="sidebar-tools"><label className="language-switch"><span aria-hidden="true">◎</span><select aria-label="Language / 界面语言" value={locale} onChange={(event) => onLocaleChange(event.target.value as Locale)}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label><button type="button" className="sidebar-toggle" aria-label={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} title={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed((value) => !value)}><span aria-hidden="true">{sidebarCollapsed ? "»" : "«"}</span></button></div>
       <div className="brand"><span className="brand-mark">{t("智")}</span><div><strong>{t("内容智能工作台")}</strong></div></div>
-      <nav aria-label={t("主要导航")}>{NAV.map((item) => <button aria-label={t(item.label)} title={sidebarCollapsed ? t(item.label) : undefined} className={view === item.id ? "active" : ""} key={item.id} onClick={() => { void navigate(item.id); }}>
+      <nav aria-label={t("主要导航")}>{NAV.map((item) => <button data-usage-action={`nav_${item.id}`} aria-label={t(item.label)} title={sidebarCollapsed ? t(item.label) : undefined} className={view === item.id ? "active" : ""} key={item.id} onClick={() => { void navigate(item.id); }}>
         <span aria-hidden="true">{getLocale() === "en" ? ({ home: "P", research: "R", canvas: "C", content: "L", settings: "S" }[item.id]) : item.icon}</span><b>{t(item.label)}</b>
       </button>)}</nav>
       <div className="sidebar-project">
@@ -270,6 +319,20 @@ export default function App() {
         </select>
       </div>
       <div className="system-status"><i className={status.includes(t("失败")) || status.includes(t("无法")) ? "bad" : ""} />{uiMessage(status)}</div>
+      <div className="sidebar-usage-bar" data-usage-ignore="1">
+        <span className="sidebar-usage-badge">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 15v-4m5 4V8m5 7V5" /></svg>
+          <span>{t("累计使用 {0}", usageTotal?.toLocaleString(locale) ?? "—")}</span>
+        </span>
+        <a href="#/admin" className="sidebar-admin-link" data-usage-ignore="1" aria-label={t("使用统计后台")} title={t("使用统计后台")} onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          // A cloud build's base tag can otherwise reload the page when the entry URL has no trailing slash.
+          event.preventDefault();
+          window.location.hash = "/admin";
+        }}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7-3 7-9V6l-7-3-7 3v6c0 6 7 9 7 9ZM9 13l2 2 4-5" /></svg>
+        </a>
+      </div>
     </aside>
     <main className="workspace">{content}</main>
   </div>;
@@ -294,11 +357,11 @@ function HomeView({ projects, activeId, busy, onCreate, onOpen, onArchive, onDel
     <section className="hero-create card">
       <textarea aria-label={t("研究主题")} value={idea} onChange={(event) => setIdea(event.target.value)} placeholder={t("例如：人工智能数据中心的电力问题，正在带来哪些新的内容机会？")} />
       <div className="create-details"><input aria-label={t("项目名称（可选）")} value={name} onChange={(event) => setName(event.target.value)} placeholder={t("项目名称（可选）")} /><input aria-label={t("内容简报")} value={brief} onChange={(event) => setBrief(event.target.value)} placeholder={t("受众、目标或限制条件（可选）")} /></div>
-      <button className="primary large" disabled={busy || idea.trim().length < 2} onClick={() => onCreate(idea, name, brief)}>{t("创建项目并开始探索")}</button>
+      <button data-usage-action="create_project" className="primary large" disabled={busy || idea.trim().length < 2} onClick={() => onCreate(idea, name, brief)}>{t("创建项目并开始探索")}</button>
     </section>
     <section className="section-block"><div className="section-title"><h2>{t("最近项目")}</h2><span>{projects.filter((item) => item.status !== "archived").length}  {t("个进行中 ·")} {projects.filter((item) => item.status === "archived").length}  {t("个已归档")}</span></div>
       <div className="project-grid">{projects.filter((item) => item.status !== "archived").map((project) => <article className={`project-card ${activeId === project.id ? "current" : ""}`} key={project.id}>
-        <button className="project-card-main" onClick={() => onOpen(project.id)}><span className="project-state">{t("进行中")}</span><h3>{project.name}</h3>{project.idea !== project.name && <p>{project.idea}</p>}<small>{t("更新于")} {new Date(project.updated_at).toLocaleString(getLocale())}</small></button>
+        <button data-usage-action="open_project" className="project-card-main" onClick={() => onOpen(project.id)}><span className="project-state">{t("进行中")}</span><h3>{project.name}</h3>{project.idea !== project.name && <p>{project.idea}</p>}<small>{t("更新于")} {new Date(project.updated_at).toLocaleString(getLocale())}</small></button>
         <div className="project-card-actions"><button className="secondary" onClick={() => onArchive(project)}>{t("归档")}</button><button className="text-button danger" onClick={() => onDelete(project)}>{t("删除")}</button></div>
       </article>)}{!projects.length && <div className="empty-state"><strong>{t("还没有项目")}</strong><p>{t("上方输入一句想法即可创建。")}</p></div>}</div>
       {projects.some((item) => item.status === "archived") && <details className="archived-projects"><summary>{t("已归档项目（")}{projects.filter((item) => item.status === "archived").length}）</summary><div className="project-grid">{projects.filter((item) => item.status === "archived").map((project) => <article className="project-card" key={project.id}><span className="project-state">{t("已归档")}</span><h3>{project.name}</h3><p>{project.idea}</p><div className="project-card-actions"><button className="secondary" onClick={() => onArchive(project)}>{t("恢复项目")}</button><button className="text-button danger" onClick={() => onDelete(project)}>{t("删除")}</button></div></article>)}</div></details>}
@@ -370,7 +433,7 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
       <div className="research-brief"><div className="section-title"><div className="heading-with-info"><h3>{t("内容简报")}</h3><InfoTip>{t("保存后会显示在白板「01 输入与简报」的「内容简报」节点；开始研究时自动保存，并作为研究与后续内容创作的要求。")}</InfoTip></div><button type="button" className="text-button" disabled={busy || savingBrief || !!brief.trim()} onClick={() => setBrief(t("目标受众：\n传播目标：\n输出形式：\n核心关注：\n语气与限制："))}>{t("插入简报模板")}</button></div><label>{t("受众、目标与创作要求（可选）")}<textarea value={brief} maxLength={5000} rows={6} disabled={busy || savingBrief} onChange={(event) => { setBrief(event.target.value); setBriefMessage(t("简报有修改，开始研究时会自动保存，也可单独保存")); }} /></label><button type="button" className="secondary" disabled={busy || savingBrief} onClick={saveBrief}>{savingBrief ? t("正在保存…") : t("保存简报")}</button>{briefMessage && <p role="status" className="brief-feedback">{briefMessage}</p>}</div>
       <div className="field"><label htmlFor="research-source">{t("内部知识源")}</label><select id="research-source" disabled={!sources.length} value={sourceId} onChange={(e) => setSourceId(e.target.value)}>{!sources.length && <option value="">{t("尚未添加知识源")}</option>}{sources.map((source) => <option value={source.id} key={source.id}>{source.name}</option>)}</select>{!sources.length && <button type="button" className="secondary" onClick={onConfigureSources}>{t("添加知识源")}</button>}</div>
       <div className="inline-fields"><label>{t("研究发现数量")} (3–20)<input type="number" min="3" max="20" aria-label={t("研究发现数量")} value={count} onChange={(e) => setCount(e.target.value)} /></label><InfoTip>{t("可填 3–20 条，默认 20 条。数量越多，研究耗时越长；证据不足时会少于目标数量，不凑数。另生成三条内容方向。")}</InfoTip></div>
-      <button className="primary large" disabled={busy || savingBrief || !sourceId || !query.trim() || !count.trim() || !Number.isInteger(Number(count)) || Number(count) < 3 || Number(count) > 20} onClick={run}>{busy ? t("正在研究…") : t("开始快速研究")}</button>
+      <button data-usage-action="start_research" className="primary large" disabled={busy || savingBrief || !sourceId || !query.trim() || !count.trim() || !Number.isInteger(Number(count)) || Number(count) < 3 || Number(count) > 20} onClick={run}>{busy ? t("正在研究…") : t("开始快速研究")}</button>
       {job && <div className={`research-progress ${job.status}`} aria-live="polite"><div className="progress-heading"><div><small>{job.status === "failed" ? t("任务失败") : job.status === "completed" ? t("任务完成") : t("实时研究进度")}</small><strong>{uiMessage(job.phase)}</strong></div><b>{Math.round(job.progress)}%</b></div><div className="progress-track"><i style={{ width: `${Math.max(2, job.progress)}%` }} /></div><p>{uiMessage(job.detail)}</p></div>}</div>
     </section>
     <section className="research-history" aria-label={t("历史研究")}><div className="section-title"><h2>{t("历史研究")}</h2><span>{t("当前项目 ·")} {history.length}  {t("次")}</span></div>
@@ -500,8 +563,8 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
           <div className="network-settings"><div className="heading-with-info"><label htmlFor="model-network">{t("网络连接方式")}</label><InfoTip>{t("自动模式会优先使用有效的 Windows 系统代理，失败后再尝试直连；企业代理支持地址及账号密码，并使用 Windows 系统证书库验证 HTTPS。")}</InfoTip></div><select id="model-network" value={form.network_mode} onChange={(e) => setForm({ ...form, network_mode: e.target.value })}><option value="inherit">{t("继承全局网络设置")}</option><option value="auto">{t("单独自动检测")}</option><option value="direct">{t("直接连接")}</option><option value="system_proxy">{t("Windows 系统代理")}</option><option value="custom_proxy">{t("企业代理手动设置")}</option></select>{form.network_mode === "custom_proxy" && <div className="proxy-fields"><label>{t("企业代理地址")}<input value={form.proxy_url} onChange={(e) => setForm({ ...form, proxy_url: e.target.value })} placeholder={t("例如 http://proxy.company.com:8080")} /></label><label>{t("代理用户名（可选）")}<input value={form.proxy_username} onChange={(e) => setForm({ ...form, proxy_username: e.target.value })} placeholder={t("域账号或代理账号")} /></label><label>{t("代理密码（可选）")}<input type="password" value={form.proxy_password} onChange={(e) => setForm({ ...form, proxy_password: e.target.value })} placeholder={selectedProvider ? t("留空则使用已保存密码") : t("输入代理密码")} /></label></div>}</div>
           <div className="model-discovery"><label>{t("当前调用模型")}<input list="provider-model-options" value={form.model_name} onChange={(e) => setForm({ ...form, model_name: e.target.value })} placeholder={t("手动输入模型 ID，或从下方选择")} /><datalist id="provider-model-options">{availableModels.map((model) => <option key={model} value={model} />)}</datalist></label><button type="button" className="secondary" disabled={busy || !form.base_url || (!form.api_key && !selectedProvider)} onClick={discoverModels}>{busy ? t("获取中…") : t("刷新模型")}</button></div>
           <div className="form-actions"><button type="button" className="secondary" disabled={!form.model_name.trim()} onClick={() => setModelOptions((items) => [...new Set([...items, form.model_name.trim()])])}>{t("将当前模型加入可调用列表")}</button></div>
-          {!!modelOptions.length && <div className="model-chips" aria-label={t("可调用模型")}>{modelOptions.map((model) => <span className="model-option" key={model}><button type="button" className={form.model_name === model ? "active" : ""} onClick={() => setForm({ ...form, model_name: model })}>{model}</button><button type="button" className="text-button danger" aria-label={t("移除 {0}", model)} onClick={() => setModelOptions((items) => items.filter((item) => item !== model))}>{t("移除")}</button></span>)}</div>}
-          {!!availableModels.length && <details className="source-panel"><summary>{t("供应商返回")} {availableModels.length}  {t("个模型，点击加入可调用列表")}</summary><label>{t("筛选模型")}<input value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} placeholder={t("输入模型名称筛选")} /></label><div className="model-chips">{availableModels.filter((model) => model.toLowerCase().includes(modelFilter.toLowerCase())).slice(0, 100).map((model) => <button type="button" key={model} className={modelOptions.includes(model) ? "active" : ""} onClick={() => { setModelOptions((items) => [...new Set([...items, model])]); setForm((current) => ({ ...current, model_name: model })); }}>{modelOptions.includes(model) ? t("已加入 · ") : "+ "}{model}</button>)}</div></details>}
+          {!!modelOptions.length && <div className="model-chips" aria-label={t("可调用模型")}>{modelOptions.map((model) => <span className="model-option" key={model}><button type="button" data-usage-action="select_model" className={form.model_name === model ? "active" : ""} onClick={() => setForm({ ...form, model_name: model })}>{model}</button><button type="button" data-usage-action="remove_available_model" className="text-button danger" aria-label={t("移除 {0}", model)} onClick={() => setModelOptions((items) => items.filter((item) => item !== model))}>{t("移除")}</button></span>)}</div>}
+          {!!availableModels.length && <details className="source-panel"><summary>{t("供应商返回")} {availableModels.length}  {t("个模型，点击加入可调用列表")}</summary><label>{t("筛选模型")}<input value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} placeholder={t("输入模型名称筛选")} /></label><div className="model-chips">{availableModels.filter((model) => model.toLowerCase().includes(modelFilter.toLowerCase())).slice(0, 100).map((model) => <button type="button" data-usage-action="add_available_model" key={model} className={modelOptions.includes(model) ? "active" : ""} onClick={() => { setModelOptions((items) => [...new Set([...items, model])]); setForm((current) => ({ ...current, model_name: model })); }}>{modelOptions.includes(model) ? t("已加入 · ") : "+ "}{model}</button>)}</div></details>}
           <div className="config-grid"><label>{t("温度")}<input type="number" min="0" max="2" step="0.1" value={form.temperature} onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })} /></label><div className="field-with-help"><div className="heading-with-info"><label htmlFor="provider-field-0">{t("最大输出 token")}</label><InfoTip>{t("最大输出可填写 1–393216 token（384K），实际输出上限以供应商和模型能力为准；数字框支持清空后重新输入。")}</InfoTip></div><input id="provider-field-0" required type="number" min="1" max="393216" step="1" value={form.max_tokens} onChange={(e) => setForm({ ...form, max_tokens: e.target.value })} /></div><label>{t("超时秒数")}<input type="number" min="5" max="300" value={form.timeout_seconds} onChange={(e) => setForm({ ...form, timeout_seconds: Number(e.target.value) })} /></label></div>
           <details className="model-advanced"><summary>{t("推理、测试与额度设置")}</summary><label className="checkbox-label"><input type="checkbox" checked={form.stream_output} onChange={(e) => setForm({ ...form, stream_output: e.target.checked })} />{t("启用流式接收（实验）")}</label><InfoTip>{t("默认使用完整响应模式以优先保证正文交付。流式模式可实时显示供应商推理和正文接收进度；遇到停滞时请关闭此项。")}</InfoTip><div className="advanced-grid"><div className="field-with-help"><div className="heading-with-info"><label htmlFor="provider-field-2">{t("思考模式")}</label><InfoTip>{t("DeepSeek 关闭思考时会明确发送 disabled；其他供应商默认不附加思考参数。开启思考且接口返回推理文本时，可在任务详情查看；流式模式支持实时显示。不同供应商的参数并不通用；额度查询需配置供应商接口。")}</InfoTip></div><select id="provider-field-2" value={form.reasoning_mode} onChange={(e) => setForm({ ...form, reasoning_mode: e.target.value })}><option value="off">{t("关闭思考 / 使用供应商默认参数")}</option><option value="effort">{t("reasoning_effort 参数")}</option><option value="thinking">{t("thinking.enabled 参数")}</option></select></div>{form.reasoning_mode === "effort" && <label>{t("思考强度")}<select value={form.reasoning_effort} onChange={(e) => setForm({ ...form, reasoning_effort: e.target.value })}><option value="low">{t("低")}</option><option value="medium">{t("中")}</option><option value="high">{t("高")}</option></select></label>}<label>{t("短文本测试模型")}<input value={form.test_model} onChange={(e) => setForm({ ...form, test_model: e.target.value })} placeholder={t("留空使用当前调用模型")} /></label><label>{t("每条线路测试超时（秒）")}<input type="number" min="5" max="30" value={form.test_timeout_seconds} onChange={(e) => setForm({ ...form, test_timeout_seconds: Number(e.target.value) })} /></label><label>{t("测试输出上限（token）")}<input type="number" min="64" max="512" value={form.test_max_tokens} onChange={(e) => setForm({ ...form, test_max_tokens: Number(e.target.value) })} /></label><label>{t("额度查询接口（可选）")}<input value={form.quota_url} onChange={(e) => setForm({ ...form, quota_url: e.target.value })} placeholder={t("供应商提供的余额或套餐接口")} /></label><label>{t("额度字段路径")}<input value={form.quota_json_path} onChange={(e) => setForm({ ...form, quota_json_path: e.target.value })} placeholder={t("如 data.balance")} /></label><label>{t("额度单位")}<input value={form.quota_unit} onChange={(e) => setForm({ ...form, quota_unit: e.target.value })} placeholder={t("元 / token / 次")} /></label></div></details>
 

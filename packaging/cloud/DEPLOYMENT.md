@@ -19,6 +19,12 @@ backend.zip 根目录同时提供 requirement.txt、requirements.txt、requireme
 | CORS_ORIGINS | 实际访问域名（仅协议、主机和端口，不带服务路径）；多个用逗号分隔。平台域名尚未提供，不能在包中猜写；同域同源访问不依赖跨域放行 |
 | CIC_SERVER_PASSWORD | 可选的工作台 Basic 登录密码，通过平台环境变量配置；不设置时依靠平台已有身份与访问控制 |
 | CIC_SERVER_USERNAME | 开启工作台登录后的用户名，默认 admin |
+| CIC_INITIAL_USAGE_BASE | 可选的前期用户使用基数，非负整数且不超过 10000000，仅首次建统计库时生效 |
+| CIC_ANALYTICS_ADMIN_USER | 独立统计后台用户名，默认 Admin |
+| CIC_ANALYTICS_ADMIN_PASS | 可选的统计后台密码；设置后由环境变量接管并禁止在线改密。生产环境建议设置，未设置时应立即登录后台修改默认密码 |
+| CIC_ANALYTICS_TOKEN_SECRET | 可选的统计后台 HMAC 密钥；未设置时自动生成并持久化到 DATA_DIR/run/analytics_token_secret |
+| CIC_ANALYTICS_TOKEN_TTL_MINUTES | 统计后台令牌有效期，默认 480 分钟 |
+| CIC_STATS_TZ_OFFSET_MINUTES | 统计自然日相对 UTC 的偏移，默认 480（UTC+8） |
 
 该服务面向受控内网共享空间；平台须设置访问权限与 HTTPS。多个用户共享项目、设置、模型密钥和知识库，不提供租户隔离。若平台网关会替换 Authorization，请使用平台身份控制，不要同时开启会冲突的应用 Basic 登录。
 
@@ -37,6 +43,8 @@ backend.zip 根目录同时提供 requirement.txt、requirements.txt、requireme
 部署后，在设置中配置模型及代理/MCP；可上传 Wiki ZIP，保留 _agent_context 的 overview.md 和 domain-map.md，然后刷新索引。客户端本机的 D 盘路径不能当作容器路径；也可把知识库挂载到容器并填写容器可读路径。模型、搜索和 MCP 都从后端发起，服务器必须能访问相应地址。
 
 项目、研究、白板编辑、AI 共创、资产导出沿用原功能。进程重启时未完成任务会被标为中断，可重试；平台不得对生成 API 或任务查询返回缓存数据。
+
+使用量统计独立保存在 DATA_DIR/usage_analytics.db，与业务库 app.db 隔离。健康检查不会创建任一数据库；首次访问使用统计接口时才按需建库。统计后台使用独立的 X-Admin-Token（兼容 Bearer）鉴权，可与工作台 Basic 登录并存。进程退出时仅对已经存在的统计库执行 WAL 检查点。
 
 ## 验收
 
