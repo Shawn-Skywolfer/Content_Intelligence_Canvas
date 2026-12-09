@@ -49,15 +49,23 @@ class WikiIndexService:
         self.chunker = chunker
         self.embeddings = embeddings
 
+    def clear_source_index(self, source_id: str) -> None:
+        self.store.clear_source(source_id)
+        self.manifest.clear_source_documents(source_id)
+
     async def refresh(self, name: str, vault_path: Path,
-                      progress: Callable[[dict[str, Any]], None] | None = None) -> IndexReport:
+                      progress: Callable[[dict[str, Any]], None] | None = None, *,
+                      source_id: str | None = None) -> IndexReport:
         connector = LocalVaultConnector(vault_path)
         health = await connector.health_check()
         if not health.healthy:
             raise ValueError(health.message)
 
-        source_id = source_id_for_path(vault_path)
-        self.manifest.upsert_source(source_id, name, str(vault_path.expanduser().resolve()))
+        if source_id is None:
+            source_id = source_id_for_path(vault_path)
+            self.manifest.upsert_source(source_id, name, str(vault_path.expanduser().resolve()))
+        elif not self.manifest.get_source(source_id):
+            raise ValueError("知识源不存在")
         refs = await connector.list_documents()
         existing = self.manifest.documents_for_source(source_id)
         current_paths = {ref.relative_path for ref in refs}
@@ -100,10 +108,9 @@ class WikiIndexService:
         for deleted_path in sorted(set(existing) - current_paths):
             if progress:
                 progress({"phase": "清理旧索引", "current_path": deleted_path, "detail": f"移除已删除词条 {deleted_path}"})
-            document_id = self.manifest.delete_document(source_id, deleted_path)
-            if document_id:
-                self.store.delete_document(document_id)
-                report.deleted += 1
+            self.store.delete_document(existing[deleted_path]["document_id"])
+            self.manifest.delete_document(source_id, deleted_path)
+            report.deleted += 1
 
         all_docs = self.manifest.documents_for_source(source_id)
         stems = {Path(path).with_suffix("").as_posix() for path in all_docs}

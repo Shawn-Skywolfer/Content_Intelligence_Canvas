@@ -13,11 +13,10 @@ def test_warning_prefix_is_removed_from_pasted_windows_path():
 
 
 def test_refresh_reports_model_read_then_current_file_and_counts(tmp_path):
+    from app.repositories.knowledge_manifest import KnowledgeManifestRepository
     events = []
-
-    class Manifest:
-        def get_source(self, source_id):
-            return {"id": "wiki", "name": "Wiki", "root_path": str(tmp_path)} if source_id == "wiki" else None
+    manifest = KnowledgeManifestRepository(tmp_path / "test.db")
+    manifest.upsert_source("wiki", "Wiki", str(tmp_path))
 
     class Context:
         def prepare_refresh(self, source_id):
@@ -25,14 +24,15 @@ def test_refresh_reports_model_read_then_current_file_and_counts(tmp_path):
             return {"status": "read", "model": "internal"}
 
     class Indexer:
-        async def refresh(self, _name, _path, progress):
+        async def refresh(self, _name, _path, progress, *, source_id):
+            assert source_id == "wiki"
             events.append("index")
             progress({"phase": "处理词条", "processed": 1, "total": 2, "current_path": "first.md", "indexed": 1})
             time.sleep(.05)
             progress({"phase": "处理词条", "processed": 2, "total": 2, "current_path": "second.md", "indexed": 2})
             return SimpleNamespace(discovered=2, indexed=2, warnings=[], to_dict=lambda: {"discovered": 2, "indexed": 2, "warnings": []})
 
-    service = KnowledgeRefreshJobs(Manifest(), Indexer(), Context())
+    service = KnowledgeRefreshJobs(manifest, Indexer(), Context())
     job = service.start("wiki")
     deadline = time.monotonic() + 2
     while job["status"] == "running" and time.monotonic() < deadline:
@@ -43,6 +43,7 @@ def test_refresh_reports_model_read_then_current_file_and_counts(tmp_path):
     assert job["agent_context"]["status"] == "read"
     assert job["estimated_total_seconds"] is not None
     assert events == ["context", "index"]
+    assert manifest.get_source("wiki")["parse_status"] == "ready"
 
 
 def test_folder_picker_ignores_stdout_warnings_and_reads_structured_result(tmp_path, monkeypatch):

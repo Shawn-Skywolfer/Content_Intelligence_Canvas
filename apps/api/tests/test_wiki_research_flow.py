@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.domain.knowledge import KnowledgeHit
+from app.repositories.knowledge_manifest import KnowledgeManifestRepository
 from app.repositories.workspace import WorkspaceRepository
 from app.services.workflow import ContentWorkflowService
+
+
+def research_retrieval(tmp_path, source_id):
+    manifest = KnowledgeManifestRepository(tmp_path / "app.db")
+    manifest.upsert_source(source_id, "Wiki", str(tmp_path))
+    return SimpleNamespace(manifest=manifest)
 
 
 def test_research_creates_only_model_authored_and_cited_nodes(tmp_path: Path) -> None:
@@ -36,7 +44,7 @@ def test_research_creates_only_model_authored_and_cited_nodes(tmp_path: Path) ->
                                for i in range(3)],
             }, {"provider": "Mock", "model": "mock-reasoner"}
 
-    workflow = ContentWorkflowService(repo, None, None, Model(), Wiki())
+    workflow = ContentWorkflowService(repo, research_retrieval(tmp_path, "source_real"), None, Model(), Wiki())
     nodes, run_id, used_llm, _ = workflow.quick_research(project["id"], "source_real", "800V DC 为什么重要？", 3, True)
     assert used_llm is True
     assert len(nodes) == 4
@@ -69,7 +77,7 @@ def test_research_synthesis_receives_global_context_from_planning(tmp_path: Path
                     "directions": [{"title": f"方向 {i}", "body": "依据供电事实",
                                     "source_finding_indexes": [0]} for i in range(3)]}, {}
 
-    workflow = ContentWorkflowService(repo, None, None, Model(), Wiki())
+    workflow = ContentWorkflowService(repo, research_retrieval(tmp_path, "source"), None, Model(), Wiki())
     nodes, *_ = workflow.quick_research(project["id"], "source", "AIDC 供电", 3, True)
     assert len(nodes) == 4
 
@@ -82,7 +90,7 @@ def test_model_error_leaves_no_fake_research_nodes(tmp_path: Path) -> None:
         def gather(self, *_args, **_kwargs):
             raise RuntimeError("模型服务不可用")
 
-    workflow = ContentWorkflowService(repo, None, None, None, FailedWiki())
+    workflow = ContentWorkflowService(repo, research_retrieval(tmp_path, "source_real"), None, None, FailedWiki())
     original = len(repo.get_canvas(project["id"])["nodes"])
     with pytest.raises(RuntimeError, match="模型服务不可用"):
         workflow.quick_research(project["id"], "source_real", "800V DC", 3, True)
@@ -151,7 +159,7 @@ def test_research_supports_twenty_findings_and_validates_bounds(tmp_path):
             assert json.loads(prompt)["finding_count"] == 20
             return {"findings": [{"type": "fact", "title": f"发现{i}", "body": "有依据的结论", "evidence_chunk_ids": [f"c{i+10}"]} for i in range(20)],
                     "directions": [{"title": f"方向{i}", "body": "可执行方向", "source_finding_indexes": [i]} for i in range(3)]}, {}
-    workflow = ContentWorkflowService(repo, None, None, AI(), Wiki())
+    workflow = ContentWorkflowService(repo, research_retrieval(tmp_path, "wiki"), None, AI(), Wiki())
     nodes, *_ = workflow.quick_research(project["id"], "wiki", "研究问题", 20, True)
     assert len(nodes) == 23
     assert nodes[19]["metadata"]["evidence"][0]["chunk_id"] == "c29"

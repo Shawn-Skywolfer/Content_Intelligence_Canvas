@@ -139,7 +139,10 @@ def list_projects() -> list[dict[str, Any]]:
 @router.post("/projects", response_model=ProjectResponse)
 def create_project(request: ProjectCreateRequest, accept_language: str = Header(default="zh-CN")) -> dict[str, Any]:
     name = request.name.strip() or request.idea.strip()[:36]
-    return get_container().workspace.create_project(name, request.idea.strip(), request.brief.strip(), language=accept_language)
+    return get_container().workspace.create_project(
+        name, request.idea.strip(), request.brief.strip(), language=accept_language,
+        default_source_id=request.default_source_id, source_ids=request.source_ids,
+    )
 
 
 @router.get("/projects/{project_id}", response_model=ProjectResponse)
@@ -151,6 +154,8 @@ def get_project(project_id: str) -> dict[str, Any]:
 def update_project(project_id: str, request: ProjectUpdateRequest) -> dict[str, Any]:
     _project(project_id)
     values = request.model_dump(exclude_none=True)
+    if "default_source_id" in request.model_fields_set:
+        values["default_source_id"] = request.default_source_id
     try:
         return get_container().workspace.update_project(project_id, values) or _project(project_id)
     except ValueError as exc:
@@ -283,8 +288,6 @@ def delete_node(project_id: str, node_id: str) -> Response:
 @router.post("/projects/{project_id}/research/quick", response_model=WorkflowResponse)
 def quick_research(project_id: str, request: QuickResearchRequest) -> WorkflowResponse:
     _project(project_id)
-    if not get_container().manifest.get_source(request.source_id):
-        raise HTTPException(404, "知识源不存在")
     try:
         nodes, run_id, used_llm, message = get_container().workflow.quick_research(
             project_id,
@@ -300,9 +303,12 @@ def quick_research(project_id: str, request: QuickResearchRequest) -> WorkflowRe
 
 @router.post("/projects/{project_id}/research/quick/start")
 def start_quick_research(project_id: str, request: QuickResearchRequest) -> dict[str, Any]:
-    _project(project_id)
-    if not get_container().manifest.get_source(request.source_id):
-        raise HTTPException(404, "知识源不存在")
+    project = _project(project_id)
+    try:
+        source_id = get_container().workflow.resolve_research_source(project, request.source_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    request = request.model_copy(update={"source_id": source_id})
     job_id = f"job_{uuid.uuid4().hex}"
     with _research_lock:
         _research_jobs[job_id] = {

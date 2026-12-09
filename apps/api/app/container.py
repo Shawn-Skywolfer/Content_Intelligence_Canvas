@@ -30,6 +30,7 @@ class AppContainer:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         self.embeddings = LocalHashEmbeddingProvider(settings.retrieval.embedding_dimensions)
         self.manifest = KnowledgeManifestRepository(settings.data_dir / "app.db")
+        self.manifest.interrupt_source_parses()
         self.workspace = WorkspaceRepository(settings.data_dir / "app.db")
         self.workspace.interrupt_magic_jobs()
         self.secrets = LocalSecretStore(settings.data_dir / "secrets.json")
