@@ -7,6 +7,7 @@ import CanvasView from "./CanvasView";
 import AssetView from "./AssetView";
 import GlobalNetworkSettings from "./GlobalNetworkSettings";
 import DeepSeekWebSettings from "./DeepSeekWebSettings";
+import { ProviderRuntimeSettings } from "./ProviderRuntimeSettings";
 import AdminDashboard from "./AdminDashboard";
 import { installUsageTracker, isAdminHash, syncUsageLocale } from "./usage";
 import {
@@ -37,6 +38,17 @@ const PROVIDER_PRESETS = {
   aihubmix: { name: "AIHubMix", base_url: "https://aihubmix.com/v1", model_name: "" },
   custom: { name: "自定义模型", base_url: "", model_name: "" },
 };
+
+function newProviderForm() {
+  return {
+    name: t("自定义模型"), protocol: "openai_compatible", base_url: "", api_key: "", model_name: "",
+    enabled: true, is_external: true, temperature: .3, max_tokens: "3000", context_window: "262144", timeout_seconds: 60,
+    network_mode: "inherit", proxy_url: "", proxy_username: "", proxy_password: "",
+    stream_output: false, reasoning_mode: "default", reasoning_effort: "medium",
+    test_model: "", test_timeout_seconds: 15, test_max_tokens: 256,
+    quota_url: "", quota_json_path: "", quota_unit: "",
+  };
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -507,7 +519,11 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
   const [, setTick] = useState(0);
   const [providers, setProviders] = useState<Provider[]>([]); const [selectedProvider, setSelectedProvider] = useState(""); const [protect, setProtect] = useState(true); const [sourceName, setSourceName] = useState(t("本地知识库")); const [sourcePath, setSourcePath] = useState(""); const [busy, setBusy] = useState(false); const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [formats, setFormats] = useState<ContentFormat[]>([]);
-  const [form, setForm] = useState({ name: t("自定义模型"), protocol: "openai_compatible", base_url: "", api_key: "", model_name: "", enabled: true, is_external: true, temperature: .3, max_tokens: "3000", context_window: "262144", timeout_seconds: 60, network_mode: "inherit", proxy_url: "", proxy_username: "", proxy_password: "", stream_output: false, reasoning_mode: "default", reasoning_effort: "medium", test_model: "", test_timeout_seconds: 15, test_max_tokens: 256, quota_url: "", quota_json_path: "", quota_unit: "" });
+  const [form, setForm] = useState(newProviderForm);
+  const savedQuota = providers.find((provider) => provider.id === selectedProvider)?.extra;
+  const canQueryQuota = !busy && !!form.quota_url.trim() && !!form.quota_json_path.trim()
+    && form.quota_url === savedQuota?.quota_url && form.quota_json_path === savedQuota?.quota_json_path
+    && form.quota_unit === String(savedQuota?.quota_unit ?? "");
   useEffect(() => { Promise.all([api.listProviders(), api.getSecurity(), api.activeProvider()]).then(([items, security, active]) => { setProviders(items); setProtect(security.protect_internal_data); setActiveProviderId(active.provider_id); const first = items.find((item) => item.id === active.provider_id) ?? items[0]; if (first) { setSelectedProvider(first.id); setFormFromProvider(first); } }).catch((error) => setModelActivity({ phase: t("加载配置失败"), started: Date.now(), error: errorText(error) })); }, []);
   useEffect(() => { const timer = setInterval(() => setTick((value) => value + 1), 1000); return () => clearInterval(timer); }, []);
   useEffect(() => { let alive = true; Promise.all(sources.map((source) => api.latestRefresh(source.id).then((job) => [source.id, job] as const).catch(() => [source.id, null] as const))).then((items) => { if (alive) { const found: Record<string, RefreshJob> = {}; for (const [id, job] of items) if (job) found[id] = job; setRefreshJobs((current) => ({ ...current, ...found })); } }); return () => { alive = false; }; }, [sources]);
@@ -521,7 +537,16 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
   function changeFormat(id: string, values: Partial<ContentFormat>) { setFormats((current) => current.map((item) => item.id === id ? { ...item, ...values } : item)); }
   async function saveFormats() { setBusy(true); try { setFormats(await api.saveContentFormats(formats)); setStatus(t("输出形态与 Prompt 已保存，后续生成将使用新配置")); } catch (error) { setStatus(errorText(error)); } finally { setBusy(false); } }
   function setFormFromProvider(provider: Provider) { setAvailableModels([]); setModelOptions(Array.isArray(provider.extra.model_options) ? provider.extra.model_options.filter((item): item is string => typeof item === "string") : [provider.model_name]); const extra = provider.extra; setForm({ name: provider.name, protocol: provider.protocol, base_url: provider.base_url, api_key: "", model_name: provider.model_name, enabled: provider.enabled, is_external: provider.is_external, temperature: provider.temperature, max_tokens: String(provider.max_tokens), context_window: String(provider.context_window ?? extra.context_window ?? 262144), timeout_seconds: provider.timeout_seconds, network_mode: String(extra.network_mode ?? "inherit"), proxy_url: String(extra.proxy_url ?? ""), proxy_username: String(extra.proxy_username ?? ""), proxy_password: "", stream_output: Boolean(extra.stream_output), reasoning_mode: String(extra.reasoning_mode ?? "default"), reasoning_effort: String(extra.reasoning_effort ?? "medium"), test_model: String(extra.test_model ?? ""), test_timeout_seconds: Number(extra.test_timeout_seconds ?? 15), test_max_tokens: Number(extra.test_max_tokens ?? 256), quota_url: String(extra.quota_url ?? ""), quota_json_path: String(extra.quota_json_path ?? ""), quota_unit: String(extra.quota_unit ?? "") }); }
-  function applyProviderPreset(key: keyof typeof PROVIDER_PRESETS) { const preset = PROVIDER_PRESETS[key]; setSelectedProvider(""); setAvailableModels([]); setModelOptions(preset.model_name ? [preset.model_name] : []); setForm({ ...form, ...preset, context_window: "262144", reasoning_mode: "default", protocol: "openai_compatible", api_key: "", enabled: true, is_external: true }); setModelActivity(null); }
+  function applyProviderPreset(key: keyof typeof PROVIDER_PRESETS) {
+    const preset = PROVIDER_PRESETS[key];
+    setSelectedProvider("");
+    setAvailableModels([]);
+    setModelFilter("");
+    setModelOptions(preset.model_name ? [preset.model_name] : []);
+    setForm({ ...newProviderForm(), ...preset, name: key === "custom" ? t(preset.name) : preset.name });
+    setQuotaResult("");
+    setModelActivity(null);
+  }
   async function saveProvider(event?: FormEvent, makeDefault = false) {
     event?.preventDefault();
     setBusy(true);
@@ -606,7 +631,7 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
         <p className="model-default-notice">{t("默认模型")} · {providers.find((item) => item.id === activeProviderId)?.name ?? t("未配置")} · {providers.find((item) => item.id === activeProviderId)?.model_name ?? t("无模型")}<InfoTip>{t("测试其他配置成功不会自动切换默认模型。")}</InfoTip></p>
         <div className="section-title"><h2>{t("自定义大模型")}</h2><button className="text-button" onClick={() => applyProviderPreset("custom")}>{t("新建配置")}</button></div>
         <div className="provider-presets"><button type="button" onClick={() => applyProviderPreset("deepseek")}><strong>DeepSeek</strong></button><button type="button" onClick={() => applyProviderPreset("aihubmix")}><strong>AIHubMix</strong></button><button type="button" onClick={() => applyProviderPreset("custom")}><strong>{t("其他供应商")}</strong></button></div>
-        {providers.length > 0 && <div className="provider-selection"><label>{t("已保存的供应商与模型")}<select value={selectedProvider} onChange={(e) => { setSelectedProvider(e.target.value); setQuotaResult(""); const provider = providers.find((item) => item.id === e.target.value); if (provider) setFormFromProvider(provider); }}><option value="">{t("新建配置")}</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.id === activeProviderId ? t("当前调用 · ") : ""}{provider.name} · {provider.model_name} · {provider.is_external ? t("外部") : t("内部")}</option>)}</select></label><button type="button" className="secondary danger" disabled={busy || !selectedProvider} onClick={deleteSelectedProvider}>{t("删除配置")}</button></div>}
+        {providers.length > 0 && <div className="provider-selection"><label>{t("已保存的供应商与模型")}<select value={selectedProvider} onChange={(e) => { setSelectedProvider(e.target.value); setQuotaResult(""); const provider = providers.find((item) => item.id === e.target.value); if (provider) { setFormFromProvider(provider); setModelActivity(null); } else { applyProviderPreset("custom"); } }}><option value="">{t("新建配置")}</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.id === activeProviderId ? t("当前调用 · ") : ""}{provider.name} · {provider.model_name} · {provider.is_external ? t("外部") : t("内部")}</option>)}</select></label><button type="button" className="secondary danger" disabled={busy || !selectedProvider} onClick={deleteSelectedProvider}>{t("删除配置")}</button></div>}
         <form onSubmit={saveProvider} className="provider-form">
           <label>{t("配置名称")}<input required maxLength={100} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
           <label>{t("接口协议")}<select value={form.protocol} onChange={(e) => setForm({ ...form, protocol: e.target.value })}><option value="openai_compatible">{t("OpenAI 兼容接口")}</option><option value="custom">{t("自定义兼容接口")}</option></select></label>
@@ -617,22 +642,31 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
           <div className="form-actions"><button type="button" className="secondary" disabled={!form.model_name.trim()} onClick={() => setModelOptions((items) => [...new Set([...items, form.model_name.trim()])])}>{t("将当前模型加入可调用列表")}</button></div>
           {!!modelOptions.length && <div className="model-chips" aria-label={t("可调用模型")}>{modelOptions.map((model) => <span className="model-option" key={model}><button type="button" data-usage-action="select_model" className={form.model_name === model ? "active" : ""} onClick={() => setForm({ ...form, model_name: model })}>{model}</button><button type="button" data-usage-action="remove_available_model" className="text-button danger" aria-label={t("移除 {0}", model)} onClick={() => setModelOptions((items) => items.filter((item) => item !== model))}>{t("移除")}</button></span>)}</div>}
           {!!availableModels.length && <details className="source-panel"><summary>{t("供应商返回")} {availableModels.length}  {t("个模型，点击加入可调用列表")}</summary><label>{t("筛选模型")}<input value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} placeholder={t("输入模型名称筛选")} /></label><div className="model-chips">{availableModels.filter((model) => model.toLowerCase().includes(modelFilter.toLowerCase())).slice(0, 100).map((model) => <button type="button" data-usage-action="add_available_model" key={model} className={modelOptions.includes(model) ? "active" : ""} onClick={() => { setModelOptions((items) => [...new Set([...items, model])]); setForm((current) => ({ ...current, model_name: model })); }}>{modelOptions.includes(model) ? t("已加入 · ") : "+ "}{model}</button>)}</div></details>}
-          <div className="config-grid"><label>{t("温度")}<input type="number" min="0" max="2" step="0.1" value={form.temperature} onChange={(e) => setForm({ ...form, temperature: Number(e.target.value) })} /></label><div className="field-with-help"><div className="heading-with-info"><label htmlFor="provider-field-0">{t("最大输出 token")}</label><InfoTip>{t("输出额度包含思考和正文，系统会按模型上下文窗口与输入长度自动调整。")}</InfoTip></div><input id="provider-field-0" required type="number" min="1" max="393216" step="1" value={form.max_tokens} onChange={(e) => setForm({ ...form, max_tokens: e.target.value })} /></div><div className="field-with-help">
-            <div className="heading-with-info">
-              <label htmlFor="provider-context-window">{t("模型上下文窗口（token）")}</label>
-              <InfoTip>{t("按供应商公布的模型容量填写。默认 262144（256K），输入、思考与正文共用窗口。")}</InfoTip>
-            </div>
-            <input id="provider-context-window" required type="number" min="8192" max="2097152" step="1" list="provider-context-window-options" value={form.context_window} onChange={(e) => setForm({ ...form, context_window: e.target.value })} />
-            <datalist id="provider-context-window-options"><option value="65536" /><option value="131072" /><option value="262144" /><option value="393216" /></datalist>
-          </div><label>{t("超时秒数")}<input type="number" min="5" max="600" value={form.timeout_seconds} onChange={(e) => setForm({ ...form, timeout_seconds: Number(e.target.value) })} /></label></div>
-          <details className="model-advanced"><summary>{t("推理、测试与额度设置")}</summary><label className="checkbox-label"><input type="checkbox" checked={form.stream_output} onChange={(e) => setForm({ ...form, stream_output: e.target.checked })} />{t("启用流式接收（实验）")}</label><InfoTip>{t("默认使用完整响应模式以优先保证正文交付。流式模式可实时显示供应商推理和正文接收进度；遇到停滞时请关闭此项。")}</InfoTip><div className="advanced-grid"><div className="field-with-help"><div className="heading-with-info"><label htmlFor="provider-field-2">{t("思考模式")}</label><InfoTip>{t("关闭思考时会发送 disabled。如果供应商拒绝该字段，系统会以供应商默认参数重试。开启流式后可在任务详情实时查看供应商返回的推理。")}</InfoTip></div><select id="provider-field-2" value={form.reasoning_mode} onChange={(e) => setForm({ ...form, reasoning_mode: e.target.value })}><option value="default">{t("供应商默认")}</option><option value="off">{t("关闭思考")}</option><option value="effort">{t("reasoning_effort 参数")}</option><option value="thinking">{t("thinking.enabled 参数")}</option></select></div>{form.reasoning_mode === "effort" && <label>{t("思考强度")}<select value={form.reasoning_effort} onChange={(e) => setForm({ ...form, reasoning_effort: e.target.value })}><option value="low">{t("低")}</option><option value="medium">{t("中")}</option><option value="high">{t("高")}</option></select></label>}<label>{t("短文本测试模型")}<input value={form.test_model} onChange={(e) => setForm({ ...form, test_model: e.target.value })} placeholder={t("留空使用当前调用模型")} /></label><label>{t("每条线路测试超时（秒）")}<input type="number" min="5" max="30" value={form.test_timeout_seconds} onChange={(e) => setForm({ ...form, test_timeout_seconds: Number(e.target.value) })} /></label><label>{t("测试输出上限（token）")}<input type="number" min="64" max="512" value={form.test_max_tokens} onChange={(e) => setForm({ ...form, test_max_tokens: Number(e.target.value) })} /></label><label>{t("额度查询接口（可选）")}<input value={form.quota_url} onChange={(e) => setForm({ ...form, quota_url: e.target.value })} placeholder={t("供应商提供的余额或套餐接口")} /></label><label>{t("额度字段路径")}<input value={form.quota_json_path} onChange={(e) => setForm({ ...form, quota_json_path: e.target.value })} placeholder={t("如 data.balance")} /></label><label>{t("额度单位")}<input value={form.quota_unit} onChange={(e) => setForm({ ...form, quota_unit: e.target.value })} placeholder={t("元 / token / 次")} /></label></div></details>
-
-          <div className="field-with-help"><div className="heading-with-info"><label htmlFor="provider-field-1">{t("模型数据边界")}</label><InfoTip>{t("仅将确实受企业控制、允许处理内部知识的模型标记为“内部”。保存当前调用模型后，可切换为默认模型。")}</InfoTip></div><select id="provider-field-1" value={form.is_external ? "external" : "internal"} onChange={(e) => setForm({ ...form, is_external: e.target.value === "external" })}><option value="external">{t("外部：数据保护开启时禁止发送内部资料")}</option><option value="internal">{t("内部：数据保护开启时仍允许调用")}</option></select></div>
-
-
-          <div className="form-actions"><button className="secondary" disabled={busy || !form.name.trim() || !form.base_url || !form.model_name}>{t("保存配置")}</button><button type="button" className="primary" disabled={busy || !form.name.trim() || !form.base_url || !form.model_name || !form.enabled} onClick={() => void saveProvider(undefined, true)}>{t("保存并设为默认")}</button><button type="button" className="secondary" disabled={busy || !selectedProvider} onClick={testProvider}>{t("短文本实测")}</button><button type="button" className="secondary" disabled={busy || !selectedProvider || !form.quota_url || !form.quota_json_path} onClick={queryQuota}>{t("刷新额度")}</button><button type="button" className="secondary" disabled={busy || !selectedProvider || selectedProvider === activeProviderId} onClick={activateModel}>{t("设为默认调用模型")}</button></div>
+          <div className="provider-field provider-data-boundary">
+            <label htmlFor="provider-data-boundary">{t("模型数据边界")}</label>
+            <select id="provider-data-boundary" aria-describedby="provider-data-help" value={form.is_external ? "external" : "internal"}
+              onChange={(event) => setForm({ ...form, is_external: event.target.value === "external" })}>
+              <option value="external">{t("外部供应商")}</option>
+              <option value="internal">{t("内部模型")}</option>
+            </select>
+            <p id="provider-data-help" className="provider-field-help">
+              {form.is_external
+                ? t("内部数据保护开启时，外部供应商无法接收内部资料。")
+                : t("仅当模型受企业控制且获准处理内部资料时选择此项。")}
+            </p>
+          </div>
+          <ProviderRuntimeSettings key={selectedProvider || "new"} settings={form} onChange={(changes) => setForm((current) => ({ ...current, ...changes }))}
+            onTest={testProvider} onQueryQuota={queryQuota} canTest={!busy && !!selectedProvider}
+            canQueryQuota={canQueryQuota}
+            quotaResult={quotaResult} />
+          <div className="form-actions provider-save-actions">
+            <button className="secondary" disabled={busy || !form.name.trim() || !form.base_url || !form.model_name}>{t("保存配置")}</button>
+            <button type="button" className="primary" disabled={busy || !form.name.trim() || !form.base_url || !form.model_name || !form.enabled}
+              onClick={() => void saveProvider(undefined, true)}>{t("保存并设为默认")}</button>
+            <button type="button" className="secondary" disabled={busy || !selectedProvider || selectedProvider === activeProviderId}
+              onClick={activateModel}>{t("设为默认调用模型")}</button>
+          </div>
         </form>
-        {quotaResult && <p className="settings-feedback" role="status">{quotaResult}</p>}
         {modelActivity && <div className={`settings-progress ${modelActivity.error || modelActivity.result?.status === "failed" ? "failed" : modelActivity.finished ? "completed" : "running"}`} role="status">
           <div className="settings-progress-head"><strong>{uiMessage(modelActivity.phase)}</strong><span>{t("已用")} {formatSeconds(Math.floor(((modelActivity.finished ?? Date.now()) - modelActivity.started) / 1000))}</span></div>
           {(providerTestJobId || typeof modelActivity.result?.capability_test === "boolean") && <><p>{t("测试文本：请只回复 OK · 模型：")}{String(modelActivity.result?.tested_model ?? (form.test_model || form.model_name))}  {t("· 网络：")}{String(modelActivity.result?.route ?? form.network_mode)}</p><p>{t("请求地址：")}{String(modelActivity.result?.endpoint ?? form.base_url)}</p></>}

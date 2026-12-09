@@ -97,7 +97,7 @@ describe("历史研究与项目入口", () => {
     expect(view.getByRole("dialog", { name: "内容简报的完整内容" }).textContent).toContain("面向技术决策者，比较 TCO");
     view.unmount();
   });
-  it("最大输出和上下文窗口可分别编辑并以数值保存", async () => {
+  it("调用设置保持可见，低频工具独立折叠，修改后保留已有配置字段", async () => {
     const provider: Provider = { id: "p1", name: "DeepSeek", protocol: "openai_compatible", base_url: "https://example.org/v1", model_name: "deepseek-flash", enabled: true, is_external: true, temperature: .3, max_tokens: 3000, timeout_seconds: 60, extra: {}, has_api_key: true, has_proxy_password: false, created_at: "", updated_at: "" };
     vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
     vi.spyOn(api, "listProjects").mockResolvedValue([]);
@@ -122,8 +122,30 @@ describe("历史研究与项目入口", () => {
     const context = view.getByLabelText("模型上下文窗口（token）") as HTMLInputElement;
     expect(context.value).toBe("262144");
     fireEvent.change(context, { target: { value: "393216" } });
+    const testDetails = view.getByText("短文本测试").closest("details")!;
+    const quotaDetails = view.getByText("供应商额度").closest("details")!;
+    expect(testDetails.open).toBe(false);
+    expect(quotaDetails.open).toBe(false);
+    fireEvent.click(view.getByText("供应商额度"));
+    expect(quotaDetails.open).toBe(true);
+    expect(testDetails.open).toBe(false);
+    fireEvent.change(view.getByLabelText("额度查询接口（可选）"), { target: { value: "https://example.org/balance" } });
+    fireEvent.change(view.getByLabelText("额度字段路径"), { target: { value: "data.balance" } });
+    expect((view.getByRole("button", { name: "刷新额度" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(view.queryByLabelText("思考强度")).toBeNull();
+    fireEvent.change(view.getByLabelText("思考模式"), { target: { value: "effort" } });
+    fireEvent.change(view.getByLabelText("思考强度"), { target: { value: "high" } });
+    const stream = view.getByRole("checkbox", { name: "实时显示模型输出" }) as HTMLInputElement;
+    fireEvent.click(stream);
+    expect(stream.checked).toBe(true);
     fireEvent.click(view.getByRole("button", { name: "保存配置" }));
-    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ max_tokens: 393216, context_window: 393216 })));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      max_tokens: 393216, context_window: 393216,
+      extra: expect.objectContaining({
+        reasoning_mode: "effort", reasoning_effort: "high", stream_output: true,
+        quota_url: "https://example.org/balance", quota_json_path: "data.balance",
+      }),
+    })));
     await waitFor(() => expect(view.getByText("配置已保存")).toBeTruthy());
     view.unmount();
   });
@@ -144,6 +166,7 @@ describe("历史研究与项目入口", () => {
     const view = render(<App />);
     fireEvent.click(view.getByRole("button", { name: "设置" }));
     fireEvent.click(view.getByRole("tab", { name: "大模型与代理" }));
+    fireEvent.click(view.getByText("短文本测试"));
     // 按钮在配置加载前已存在，但尚不可操作；等待已有模型完成初始化。
     await waitFor(() => expect((view.getByRole("button", { name: "短文本实测" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(view.getByRole("button", { name: "短文本实测" }));
