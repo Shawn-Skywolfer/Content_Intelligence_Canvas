@@ -742,3 +742,36 @@ html[lang="en"] .settings-tabs { flex-wrap: nowrap; }
 @media (max-width: 400px) {
   .admin-record-filters { grid-template-columns: minmax(0, 1fr); }
 }
+
+.admin-tabs { margin-bottom: 18px; }
+.admin-knowledge, .admin-wiki-list { display: grid; gap: 14px; }
+.admin-wiki-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr)); align-items: start; }
+.admin-wiki-card { overflow-wrap: anywhere; }
+.admin-wiki-card p { margin: 8px 0; }
+.admin-wiki-title, .admin-wiki-actions, .wiki-domain-tags {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.admin-wiki-title h2 { margin: 0; }
+.wiki-badge { padding: 3px 8px; border-radius: 4px; background: #f0f1f3; color: #444d5c; font-size: 12px; }
+.wiki-badge.ready { background: #e8f2ed; color: #215436; }
+.wiki-badge.parsing, .wiki-badge.failed { background: #fcebed; color: var(--red-dark); }
+.wiki-domain-tags { margin: 10px 0; padding: 0; list-style: none; }
+.admin-wiki-actions { margin-top: 14px; }
+.wiki-replacement { display: grid; gap: 4px; max-width: 100%; }
+.wiki-replacement input { min-width: 0; max-width: 100%; height: auto; padding: 4px; }
+.admin-wiki-progress { display: grid; gap: 4px; margin-top: 10px; font-size: 13px; }
+.admin-wiki-progress progress { width: 100%; accent-color: var(--red); }
+
+.wiki-binding { display: grid; gap: 8px; margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px 12px; }
+.wiki-binding legend { color: var(--muted); padding-inline: 4px; font-size: 13px; }
+.wiki-binding select { min-width: 0; max-width: 100%; width: 100%; }
+.wiki-binding summary, .canvas-wiki-binding summary { cursor: pointer; overflow-wrap: anywhere; }
+.wiki-binding-options { display: grid; gap: 6px; margin-top: 7px; }
+.wiki-binding-options label { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+.wiki-binding-options input { flex: none; width: 16px; height: 16px; accent-color: var(--red); }
+.canvas-wiki-binding { max-width: min(420px, 100%); min-width: 0; }
+.canvas-wiki-binding > summary { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.canvas-wiki-binding form { display: grid; gap: 8px; margin-top: 6px; }
+.canvas-wiki-binding form button { justify-self: start; }
+.canvas-page .page-header { flex-wrap: wrap; }
+.canvas-page .page-actions { min-width: 0; max-width: 100%; }

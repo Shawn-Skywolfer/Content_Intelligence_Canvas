@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     analytics_token_secret: str | None = Field(default=None, validation_alias=AliasChoices("CIC_ANALYTICS_TOKEN_SECRET"))
     analytics_token_ttl_minutes: int = Field(default=480, validation_alias=AliasChoices("CIC_ANALYTICS_TOKEN_TTL_MINUTES"), gt=0, le=10080)
     stats_tz_offset_minutes: int = Field(default=480, validation_alias=AliasChoices("CIC_STATS_TZ_OFFSET_MINUTES"), ge=-840, le=840)
+    admin_managed_knowledge: bool = Field(default=False, validation_alias="CIC_ADMIN_MANAGED_KNOWLEDGE")
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
 
     @field_validator("data_dir")

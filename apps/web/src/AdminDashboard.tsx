@@ -4,6 +4,7 @@ import {
   type AnalyticsRecordPage, type AnalyticsRecordFilters,
 } from "./api";
 import { getLocale, t, uiMessage, useLocale, type Locale } from "./i18n";
+import AdminKnowledge from "./AdminKnowledge";
 
 const TOKEN_KEY = "cic.analytics.admin_token";
 const PAGE_SIZE = 25;
@@ -41,11 +42,13 @@ export default function AdminDashboard({ onLocaleChange, onReturn }: { onLocaleC
   const [days, setDays] = useState(30);
   const [revision, setRevision] = useState(0);
   const [passwordOpen, setPasswordOpen] = useState(false);
+  const [tab, setTab] = useState<"usage" | "knowledge">("usage");
 
   function authenticate(next: string, status = "") {
     setToken(next);
     setNotice(status);
     setPasswordOpen(false);
+    if (!next) setTab("usage");
     try {
       if (next) sessionStorage.setItem(TOKEN_KEY, next);
       else sessionStorage.removeItem(TOKEN_KEY);
@@ -75,11 +78,11 @@ export default function AdminDashboard({ onLocaleChange, onReturn }: { onLocaleC
         <h1>{t("使用统计后台")}</h1>
         <div className="admin-toolbar">
           {token && <>
-            <select aria-label={t("统计时间窗口")} value={days} onChange={(event) => setDays(Number(event.target.value))}>
+            {tab === "usage" && <select aria-label={t("统计时间窗口")} value={days} onChange={(event) => setDays(Number(event.target.value))}>
               {[7, 30, 90].map((day) => <option value={day} key={day}>{t("近 {0} 天", day)}</option>)}
-            </select>
+            </select>}
             <button className="admin-header-button" onClick={() => setRevision((value) => value + 1)}>{t("刷新")}</button>
-            <button className="admin-header-button" aria-expanded={passwordOpen} onClick={() => setPasswordOpen((open) => !open)}>{t("修改密码")}</button>
+            <button className="admin-header-button" aria-expanded={tab === "usage" && passwordOpen} onClick={() => { setTab("usage"); setPasswordOpen(tab !== "usage" || !passwordOpen); }}>{t("修改密码")}</button>
             <button className="admin-header-button" onClick={() => authenticate("")}>{t("退出登录")}</button>
           </>}
           <select aria-label="Language / 界面语言" value={locale} onChange={(event) => onLocaleChange(event.target.value as Locale)}>
@@ -89,8 +92,18 @@ export default function AdminDashboard({ onLocaleChange, onReturn }: { onLocaleC
       </div>
     </header>
     <main className="admin-main">
-      {token ? <AdminContent key={token} token={token} days={days} revision={revision} passwordOpen={passwordOpen}
-        onOpenPassword={() => setPasswordOpen(true)} onAuthenticate={authenticate} />
+      {token ? <>
+        <nav className="settings-tabs admin-tabs" role="tablist" aria-label={t("后台功能")}>
+          {([["usage", "使用统计"], ["knowledge", "知识库管理"]] as const).map(([id, label]) =>
+            <button key={id} id={`admin-tab-${id}`} role="tab" aria-controls="admin-panel" aria-selected={tab === id}
+              className={tab === id ? "active" : ""} onClick={() => setTab(id)}>{t(label)}</button>)}
+        </nav>
+        <div id="admin-panel" role="tabpanel" aria-labelledby={`admin-tab-${tab}`}>
+          {tab === "usage" ? <AdminContent key={token} token={token} days={days} revision={revision} passwordOpen={passwordOpen}
+            onOpenPassword={() => setPasswordOpen(true)} onAuthenticate={authenticate} />
+            : <AdminKnowledge key={token} token={token} revision={revision} onExpired={() => authenticate("", "登录已过期，请重新登录")} />}
+        </div>
+      </>
         : <section className="card admin-card admin-login">
           <h2>{t("管理员登录")}</h2>
           <form className="admin-form" onSubmit={login}>

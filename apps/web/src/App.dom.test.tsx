@@ -6,7 +6,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { api } from "./api";
-import type { CanvasData, CanvasNode, Project, ResearchRun, Provider } from "./api";
+import type { CanvasData, CanvasNode, Project, ResearchRun, Provider, Source } from "./api";
 
 vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 
@@ -32,6 +32,57 @@ const run: ResearchRun = {
 };
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+const wikiSources: Source[] = [
+  { id: "cooling", name: "液冷 Wiki", connector_type: "local_vault", root_path: "/cooling", enabled: true, parse_status: "pending" },
+  { id: "power", name: "供电 Wiki", connector_type: "local_vault", root_path: "/power", enabled: true, parse_status: "ready", article_count: 120, ai_summary: "供电与电能变换" },
+  { id: "hidden", name: "已停用 Wiki", connector_type: "local_vault", root_path: "/hidden", enabled: false, parse_status: "ready" },
+];
+
+describe("项目知识库与托管设置", () => {
+  it("创建时绑定 Wiki，快速研究默认使用项目 Wiki 并允许切换绑定", async () => {
+    vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+    vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: true, server_mode: true });
+    vi.spyOn(api, "listProjects").mockResolvedValue([]);
+    vi.spyOn(api, "listSources").mockResolvedValue(wikiSources);
+    vi.spyOn(api, "listRuns").mockResolvedValue([]);
+    const create = vi.spyOn(api, "createProject").mockImplementation(async (idea, _name, _brief, binding) => ({ ...project, idea, ...binding }));
+    const update = vi.spyOn(api, "updateProject").mockImplementation(async (_id, values) => ({ ...project, ...values }));
+    const view = render(<App />);
+    const selector = await view.findByLabelText("默认 Wiki") as HTMLSelectElement;
+    expect([...selector.options].map((option) => option.value)).toEqual(["", "power", "cooling"]);
+    fireEvent.change(selector, { target: { value: "cooling" } });
+    fireEvent.change(view.getByLabelText("研究主题"), { target: { value: "冷却研究主题" } });
+    fireEvent.click(view.getByRole("button", { name: "创建项目并开始探索" }));
+    const research = await view.findByLabelText("内部知识源") as HTMLSelectElement;
+    expect(create).toHaveBeenCalledWith("冷却研究主题", "", "", { default_source_id: "cooling", source_ids: ["cooling"] });
+    expect(research.value).toBe("cooling");
+    fireEvent.change(research, { target: { value: "power" } });
+    fireEvent.click(view.getByRole("button", { name: "保存为项目默认 Wiki" }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith(project.id, { default_source_id: "power", source_ids: ["power"] }));
+    expect(await view.findByText("项目知识库已保存")).toBeTruthy();
+    expect(research.value).toBe("power");
+  });
+
+  it("托管模式的知识源设置只展示启用且就绪的 Wiki", async () => {
+    vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+    vi.spyOn(api, "listProjects").mockResolvedValue([]);
+    vi.spyOn(api, "listSources").mockResolvedValue(wikiSources);
+    vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: true, server_mode: true });
+    vi.spyOn(api, "listProviders").mockResolvedValue([]);
+    vi.spyOn(api, "activeProvider").mockResolvedValue({ provider_id: null, model_name: null });
+    vi.spyOn(api, "getSecurity").mockResolvedValue({ protect_internal_data: true });
+    vi.spyOn(api, "listContentFormats").mockResolvedValue([]);
+    const view = render(<App />);
+    fireEvent.click(view.getByRole("button", { name: "设置" }));
+    expect(await view.findByText("供电 Wiki（已就绪 · 120 词条）")).toBeTruthy();
+    expect(view.getByText("供电与电能变换")).toBeTruthy();
+    expect(view.getByRole("link", { name: "打开管理后台" }).getAttribute("href")).toBe("#/admin");
+    expect(view.queryByText(/液冷 Wiki|已停用 Wiki/)).toBeNull();
+    expect(view.queryByLabelText(/上传 Wiki ZIP|本地知识库文件夹路径/)).toBeNull();
+    expect(view.queryByRole("button", { name: /移除|刷新知识库|添加知识源/ })).toBeNull();
+  });
+});
 
 describe("历史研究与项目入口", () => {
   it("全局侧边栏可折叠、跨页面保留并在重新打开后记住状态", async () => {
@@ -160,6 +211,7 @@ describe("历史研究与项目入口", () => {
     vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
     vi.spyOn(api, "listProjects").mockResolvedValue([]);
     vi.spyOn(api, "listSources").mockResolvedValue([]);
+    vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: false, server_mode: false });
     vi.spyOn(api, "listProviders").mockResolvedValue([]);
     vi.spyOn(api, "activeProvider").mockResolvedValue({ provider_id: null, model_name: null });
     vi.spyOn(api, "getSecurity").mockResolvedValue({ protect_internal_data: true });
@@ -168,7 +220,7 @@ describe("历史研究与项目入口", () => {
     const create = vi.spyOn(api, "createSource").mockResolvedValue({ id: "wiki", name: "本地知识库", root_path: "D:\\Wiki\\wiki", connector_type: "local_vault", enabled: true });
     const view = render(<App />);
     fireEvent.click(view.getByRole("button", { name: "设置" }));
-    const field = view.container.querySelector(".folder-picker input") as HTMLInputElement;
+    const field = await view.findByPlaceholderText(/LLM-Wiki/) as HTMLInputElement;
     fireEvent.paste(field, { clipboardData: { getData: () => "[WARNING] Ignore caches that are heterogeneousD:\\Wiki\\wiki" } });
     expect(field.value).toBe("D:\\Wiki\\wiki");
     fireEvent.click(view.getByRole("button", { name: "添加知识源" }));

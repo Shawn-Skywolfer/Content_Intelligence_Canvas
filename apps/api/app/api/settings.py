@@ -6,7 +6,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from pydantic import ValidationError
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+
+from app.api.knowledge import require_knowledge_write
 
 from app.container import get_container
 from app.schemas.workspace import (
@@ -264,7 +266,7 @@ def export_settings() -> dict[str, Any]:
 
 
 @router.post("/settings/import")
-def import_settings(backup: dict[str, Any]) -> dict[str, Any]:
+def import_settings(backup: dict[str, Any], request: Request = None) -> dict[str, Any]:
     if backup.get("backup_type") != "content-intelligence-canvas-settings" or backup.get("version") != 1:
         raise HTTPException(422, "不是此应用支持的设置备份文件")
     try:
@@ -292,6 +294,8 @@ def import_settings(backup: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("知识源名称无效")
     except (KeyError, TypeError, ValueError, ValidationError) as exc:
         raise HTTPException(422, f"导入文件校验失败：{exc}") from exc
+    if request is not None and sources:
+        require_knowledge_write(request)
     container = get_container()
     if network:
         NetworkSettings(container.workspace, container.secrets).save(network.model_dump())

@@ -16,6 +16,8 @@ class ProjectCreateRequest(BaseModel):
     name: str = Field(default="", max_length=120)
     idea: str = Field(min_length=2, max_length=2000)
     brief: str = Field(default="", max_length=5000)
+    default_source_id: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -23,6 +25,8 @@ class ProjectUpdateRequest(BaseModel):
     idea: str | None = Field(default=None, max_length=2000)
     brief: str | None = Field(default=None, max_length=5000)
     status: Literal["active", "archived"] | None = None
+    default_source_id: str | None = None
+    source_ids: list[str] | None = None
 
 
 class ProjectResponse(BaseModel):
@@ -33,6 +37,8 @@ class ProjectResponse(BaseModel):
     status: str
     created_at: str
     updated_at: str
+    default_source_id: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class CanvasNode(BaseModel):
@@ -107,7 +113,7 @@ class NodeSummaryRequest(BaseModel):
 
 
 class QuickResearchRequest(BaseModel):
-    source_id: str
+    source_id: str | None = None
     query: str = Field(min_length=2, max_length=500)
     finding_count: int = Field(default=20, ge=3, le=20)
     use_llm: bool = True

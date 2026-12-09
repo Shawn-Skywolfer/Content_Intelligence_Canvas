@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { type AnalyticsSettings, type AnalyticsStats } from "./api";
+import { type AdminSource, type AnalyticsSettings, type AnalyticsStats, type RefreshJob } from "./api";
 import { setLocale } from "./i18n";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -97,6 +97,103 @@ async function signIn() {
 }
 
 describe("admin dashboard", () => {
+  it("manages Wiki policy, multiple ZIPs, parse progress, replacement, status and deletion", async () => {
+    let managed = false;
+    let sources: AdminSource[] = [];
+    let polls = 0;
+    const baseFetch = fetchMock.getMockImplementation()!;
+    const job: RefreshJob = {
+      job_id: "wiki-job", source_id: "power", status: "running", phase: "处理词条", detail: "读取 Wiki",
+      processed: 1, total: 2, current_path: "a.md", indexed: 1, unchanged: 0, warnings_count: 0,
+      elapsed_seconds: 1, estimated_total_seconds: 2, error: null, agent_context: null, report: null,
+    };
+    fetchMock.mockImplementation(async (input, options) => {
+      const url = new URL(String(input), location.origin);
+      const path = url.pathname;
+      if (path.endsWith("/knowledge/policy")) return Response.json({ admin_managed_knowledge: managed, server_mode: true });
+      if (path.endsWith("/admin/knowledge-settings")) {
+        managed = JSON.parse(String(options?.body)).admin_managed_knowledge;
+        return Response.json({ admin_managed_knowledge: managed, server_mode: true });
+      }
+      if (path.endsWith("/admin/knowledge-sources/upload-zip")) {
+        const id = url.searchParams.get("replace_source_id") || url.searchParams.get("name")!;
+        const source: AdminSource = {
+          id, name: id, enabled: true, connector_type: "local_vault", root_path: "/wiki",
+          parse_status: id === "power" ? "parsing" : "ready",
+          refresh_job: id === "power" ? job : null,
+        };
+        polls = 0;
+        sources = [...sources.filter((item) => item.id !== id), source];
+        return Response.json(source);
+      }
+      if (path.endsWith("/admin/knowledge-sources")) {
+        if (++polls > 1) sources = sources.map((source) => source.id === "power" ? {
+          ...source, parse_status: "ready", refresh_job: null, article_count: 2, ai_summary: "供电知识领域摘要",
+          ai_domains: ["电能变换"], parsed_model: "wiki-model", last_parsed_at: "2026-12-09T02:00:00Z",
+        } : source);
+        return Response.json(sources);
+      }
+      if (path.endsWith("/power/parse")) {
+        polls = 0;
+        sources = sources.map((source) => source.id === "power" ? { ...source, parse_status: "parsing", refresh_job: job } : source);
+        return Response.json(job);
+      }
+      if (path.endsWith("/power") && options?.method === "PATCH") {
+        sources = sources.map((source) => source.id === "power" ? { ...source, ...JSON.parse(String(options.body)) } : source);
+        return Response.json(sources.find((source) => source.id === "power"));
+      }
+      if (path.endsWith("/power") && options?.method === "DELETE") {
+        sources = sources.filter((source) => source.id !== "power");
+        return new Response(null, { status: 204 });
+      }
+      return baseFetch(input, options);
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<App />);
+      await signIn();
+      const tab = screen.getByRole("tab", { name: "知识库管理" });
+      fireEvent.click(tab);
+      expect(tab.getAttribute("aria-selected")).toBe("true");
+      const managedSwitch = await screen.findByLabelText<HTMLInputElement>("开启管理员托管知识库模式");
+      await waitFor(() => expect(managedSwitch.disabled).toBe(false));
+      fireEvent.click(managedSwitch);
+      expect(await screen.findByText("托管设置已保存")).toBeTruthy();
+      expect(managedSwitch.checked).toBe(true);
+      expect(requestsTo("/admin/knowledge-settings")[0][1]?.headers).toMatchObject({ "X-Admin-Token": "test-token" });
+
+      const input = screen.getByLabelText<HTMLInputElement>("选择 Wiki ZIP");
+      expect(input.multiple).toBe(true);
+      fireEvent.change(input, { target: { files: [new File(["zip"], "power.zip"), new File(["zip"], "cooling.zip")] } });
+      fireEvent.click(screen.getByRole("button", { name: "上传知识库" }));
+      await screen.findByText("已上传 2 / 2 个知识库");
+      expect(requestsTo("/upload-zip").map(([url]) => new URL(String(url)).searchParams.get("name"))).toEqual(["power", "cooling"]);
+      expect(screen.getByRole("progressbar", { name: "解析进度" })).toBeTruthy();
+      const card = within((await screen.findByRole("heading", { name: "power" })).closest("article")!);
+      expect(await card.findByText("供电知识领域摘要", {}, { timeout: 2000 })).toBeTruthy();
+      expect(card.getByText("电能变换")).toBeTruthy();
+      expect(card.getByText("已就绪")).toBeTruthy();
+      expect(card.getByText(/wiki-model/)).toBeTruthy();
+      fireEvent.click(card.getByRole("button", { name: "停用" }));
+      expect(await card.findByText("已停用")).toBeTruthy();
+      fireEvent.click(card.getByRole("button", { name: "启用" }));
+      expect(await card.findByText("已启用")).toBeTruthy();
+      fireEvent.click(card.getByRole("button", { name: "重新解析" }));
+      expect(await screen.findByText("解析任务已启动")).toBeTruthy();
+      await waitFor(() => expect((card.getByLabelText("覆盖更新 ZIP") as HTMLInputElement).disabled).toBe(false), { timeout: 2000 });
+      fireEvent.change(card.getByLabelText("覆盖更新 ZIP"), { target: { files: [new File(["zip"], "replacement.zip")] } });
+      expect(await screen.findByText("知识库已覆盖更新")).toBeTruthy();
+      expect(String(requestsTo("/upload-zip").at(-1)?.[0])).toContain("replace_source_id=power");
+      await waitFor(() => expect((card.getByRole("button", { name: "删除" }) as HTMLButtonElement).disabled).toBe(false), { timeout: 2000 });
+      fireEvent.click(card.getByRole("button", { name: "删除" }));
+      expect(await screen.findByText("知识库已删除")).toBeTruthy();
+      expect(screen.queryByRole("heading", { name: "power" })).toBeNull();
+      expect(screen.getByRole("heading", { name: "cooling" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("tab", { name: "使用统计" }));
+      expect(await screen.findByRole("region", { name: "使用概览" })).toBeTruthy();
+    } finally { confirm.mockRestore(); }
+  });
+
   it("signs in from #/admin, renders metrics and supports bilingual trends and filtered records", async () => {
     render(<App />);
     const kpis = within(await signIn());

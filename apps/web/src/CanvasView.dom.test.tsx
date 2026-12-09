@@ -7,7 +7,7 @@ import { act, fireEvent, render, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest";
 import CanvasView from "./CanvasView";
 import { api } from "./api";
-import type { CanvasData, CanvasNode, Project } from "./api";
+import type { CanvasData, CanvasNode, Project, Source } from "./api";
 
 class ResizeObserverStub {
   observe() {}
@@ -32,6 +32,31 @@ const canvas: CanvasData = {
 };
 
 describe("真实 React Flow 中的研究历史跳转", () => {
+  it("白板顶部保存默认和关联 Wiki", async () => {
+    const sources: Source[] = ["power", "cooling"].map((id) => ({
+      id, name: id === "power" ? "供电 Wiki" : "液冷 Wiki", enabled: true, connector_type: "local_vault",
+      root_path: `/wiki/${id}`, parse_status: "ready", article_count: 120,
+    }));
+    const original = { ...project, default_source_id: "power", source_ids: ["power"] };
+    const update = vi.spyOn(api, "updateProject").mockImplementation(async (_id, values) => ({ ...original, ...values }));
+    function Board() {
+      const [activeProject, setProject] = useState<Project>(original);
+      return <CanvasView project={activeProject} sources={sources} onProjectChanged={setProject} canvas={canvas}
+        selectedIds={[]} setSelectedIds={() => {}} onChange={() => {}} onRefresh={async () => {}} setStatus={() => {}} />;
+    }
+    const view = render(<Board />);
+    try {
+      const summary = view.getByText("当前 Wiki：供电 Wiki（已就绪 · 120 词条）");
+      fireEvent.click(summary);
+      fireEvent.click(view.getByText("关联 Wiki（1）"));
+      fireEvent.click(view.getByRole("checkbox", { name: /液冷 Wiki/ }));
+      fireEvent.change(view.getByLabelText("默认 Wiki"), { target: { value: "cooling" } });
+      fireEvent.click(view.getByRole("button", { name: "保存项目知识库" }));
+      await waitFor(() => expect(update).toHaveBeenCalledWith(project.id, { default_source_id: "cooling", source_ids: ["power", "cooling"] }));
+      expect(await view.findByText(/当前 Wiki：液冷 Wiki/)).toBeTruthy();
+    } finally { view.unmount(); update.mockRestore(); }
+  });
+
   it("加载九个预选节点后保持稳定，不触发循环更新", async () => {
     const selectionUpdates = vi.fn();
     function HistoryBoard() {
