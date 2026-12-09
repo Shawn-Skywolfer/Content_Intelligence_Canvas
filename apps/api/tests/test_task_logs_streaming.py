@@ -76,7 +76,7 @@ def test_logs_survive_restart_export_all_and_stopped_only_deletion_retains_nodes
 
 def setup_gateway(tmp_path, monkeypatch, handler):
     repo = WorkspaceRepository(tmp_path / "app.db")
-    provider = repo.upsert_provider({"name": "流式模型", "model_name": "m", "base_url": "https://model.example/v1", "is_external": False, "max_tokens": 393216, "extra": {"network_mode": "direct", "stream_output": True}})
+    provider = repo.upsert_provider({"name": "流式模型", "model_name": "m", "base_url": "https://model.example/v1", "is_external": False, "max_tokens": 393216, "context_window": 524288, "extra": {"network_mode": "direct", "stream_output": True}})
     gateway = AIProviderGateway(repo, LocalSecretStore(tmp_path / "secret.json"))
     real_client = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
@@ -251,3 +251,34 @@ def test_existing_provider_uses_complete_response_by_default(tmp_path, monkeypat
     with cancellation_scope(token):
         assert gateway.complete("系统", "问题", provider=provider)[0] == "完整正文"
     assert events[-1]["metrics"]["stage"] == "complete"
+
+
+def test_long_first_response_and_reasoning_gaps_are_within_stream_budget(tmp_path, monkeypatch):
+    from threading import Event
+    from time import monotonic
+    from app.services.ai import streaming
+
+    offset = 0
+    tick = Event()
+    monkeypatch.setattr(streaming, "time", SimpleNamespace(monotonic=lambda: monotonic() + offset))
+
+    class SlowReasoning(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal offset
+            yield sse(chunk(reasoning="首段推理")).encode()
+            offset = 155  # An 85-second gap after the first reasoning delta.
+            tick.wait(.25)
+            yield sse(chunk(content="正文", finish="stop")).encode()
+
+    def handler(request):
+        nonlocal offset
+        assert request.extensions["timeout"]["read"] == 120
+        offset = 70  # Wait more than the old 60-second limit for the first delta.
+        tick.wait(.25)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=SlowReasoning())
+
+    gateway, provider, token, events = setup_gateway(tmp_path, monkeypatch, handler)
+    with cancellation_scope(token):
+        assert gateway.complete("系统", "要求", provider=provider)[0] == "正文"
+    assert events[-1]["metrics"]["idle_timeout_seconds"] == 90
+    assert events[-1]["metrics"]["reasoning_chars"] == len("首段推理")

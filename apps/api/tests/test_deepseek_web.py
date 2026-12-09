@@ -123,7 +123,7 @@ def test_auto_selected_web_material_reaches_model_and_downstream_node(tmp_path, 
             prompts.append(json.loads(prompt))
             return "综合结论", {"provider": "test", "model": "test"}
     workflow = ContentWorkflowService(repo, None, None, AI(), None, router)
-    workflow._wiki_context = lambda *args: [{"chunk_id": "wiki", "excerpt": "Wiki 证据"}]
+    workflow._wiki_context = lambda *args, **kwargs: [{"chunk_id": "wiki", "excerpt": "Wiki 证据"}]
     created, *_ = workflow.magic(project["id"], [node["id"]], "综合资料", output_type, web_search=True)
     assert prompts[0]["web_evidence"][0]["provider"] == "DeepSeek Search/Fetch"
     assert prompts[0]["web_evidence"][0]["content"] == full_text

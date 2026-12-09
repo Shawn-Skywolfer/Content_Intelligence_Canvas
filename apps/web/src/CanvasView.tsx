@@ -217,6 +217,11 @@ function TaskDetails({ job, nodes, formats, controls, pending, message, onClose,
       {job.result?.failure && <div className="settings-error"><strong>{job.result.failure.http_status == null ? t("未收到 HTTP 响应") : `HTTP ${job.result.failure.http_status}`} · {job.result.failure.operation}</strong><p>{uiMessage(job.result.failure.reason)}</p><p>{t("处理建议：")}{uiMessage(job.result.failure.suggestion)}</p><p>{t("请求地址：")}{job.result.failure.endpoint}</p></div>}
       <p>{t("本次调用：")}{job.provider?.name || t("旧版未记录")} · {job.provider?.model_name || t("模型未记录")} · {NETWORK_LABELS[job.provider?.network_mode || ""] || t("网络未记录")}</p>
       {job.provider?.base_url && <p>{t("接口：")}{job.provider.base_url}</p>}
+      {job.provider?.context_window != null && <p>{t("模型上下文窗口（token）")} {job.provider.context_window.toLocaleString()} · {t("思考模式")} {
+        job.provider.reasoning_mode === "thinking" ? t("thinking.enabled 参数") :
+          job.provider.reasoning_mode === "effort" ? t("reasoning_effort 参数") :
+            job.provider.reasoning_mode === "off" ? t("关闭思考") : t("供应商默认")
+      }</p>}
       <div className="task-detail-actions">{controls}</div><TaskLogExport jobId={job.job_id} />
       <details className="provider-reasoning-panel"><summary>{t("供应商模型推理输出（实时）")}</summary><InfoTip>{t("仅展示本任务所选模型 API 实际返回的 reasoning_content / reasoning 文本，不生成或推测。此处按最近 200 条日志汇总，本次调用及历次执行的完整内容可导出 LOG。")}</InfoTip>{reasoningEvents.length ? <div className="provider-reasoning-text">{reasoningEvents.map((event, index) => <pre key={index}>{String(event.metrics!.provider_reasoning)}</pre>)}</div> : <p>{t("供应商尚未返回推理文本；未开启思考或不提供此字段的模型仍可正常生成正文。")}</p>}</details>
       <h3>{t("实时执行 LOG")}</h3><InfoTip>{t("实时记录处理阶段、连接线路、HTTP、接收进度及错误。供应商返回的推理文本也会独立记录。此处显示最近 200 条；导出包含全部日志与历次重试记录。")}</InfoTip>{job.events?.length ? <ol className="task-event-list">{job.events.map((event, index) => <li key={index} className={`task-log-${event.level || "info"}`}><small>{new Date(event.at).toLocaleTimeString(getLocale())}  {t("· 第 {0} 次 ·", event.attempt)} {event.level === "error" ? t("错误") : event.level === "warning" ? t("警告") : t("信息")}</small><strong>{uiMessage(event.phase)}</strong><p>{uiMessage(event.detail)}</p><TaskTelemetry metrics={event.metrics} /></li>)}</ol> : <p>{t("旧版任务没有逐步记录。")}</p>}

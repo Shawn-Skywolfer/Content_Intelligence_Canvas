@@ -1128,6 +1128,9 @@ class WorkspaceRepository:
     def upsert_provider(self, values: dict[str, Any]) -> dict[str, Any]:
         provider_id = values.get("id") or f"prv_{uuid.uuid4().hex}"
         now = utc_now()
+        extra = dict(values.get("extra") or {})
+        if values.get("context_window") is not None:
+            extra["context_window"] = values["context_window"]
         with self._connect() as db:
             db.execute(
                 """
@@ -1155,7 +1158,7 @@ class WorkspaceRepository:
                     float(values.get("temperature", 0.3)),
                     int(values.get("max_tokens", 3000)),
                     int(values.get("timeout_seconds", 60)),
-                    json.dumps(values.get("extra", {})),
+                    json.dumps(extra),
                     now,
                     now,
                 ),

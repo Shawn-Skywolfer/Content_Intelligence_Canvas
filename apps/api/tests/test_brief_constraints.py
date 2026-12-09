@@ -14,16 +14,25 @@ def test_no_brief_does_not_add_model_calls():
     ai.complete_json.assert_not_called()
 
 
-def test_reviewer_cannot_waive_program_count_and_repair_receives_originals():
+def test_reviewer_cannot_waive_program_count_and_repair_receives_bounded_evidence():
     full = "完整词条" * 2000 + "末尾的必要适用条件"
     ai = SimpleNamespace(complete_json=Mock(return_value=({"compliant": True, "violations": []}, {})),
                          complete=Mock(return_value=("【简报】合规正文", {})))
     events = []
-    body, check = enforce_brief(ai, "【简报】" + "过长文字" * 40, "必须以【简报】开头，不超过30字", "润色", {"wiki_evidence": [{"text": full}]}, events.append)
+    original = {"text": full, "chunk_id": "aa", "source_id": "wiki", "path": "a.md",
+                "references": ["适用条件"], "read_mode": "full_document"}
+    body, check = enforce_brief(ai, "【简报】" + "过长文字" * 40, "必须以【简报】开头，不超过30字", "润色",
+                                {"wiki_evidence": [original]}, events.append)
     assert body == "【简报】合规正文" and check["repaired"]
     assert ai.complete_json.call_count == 2
     repair = json.loads(ai.complete.call_args.args[1])
-    assert repair["wiki_evidence"][0]["text"] == full
+    compact = repair["wiki_evidence"][0]
+    assert len(compact["text"]) < 1200
+    assert "末尾的必要适用条件" in compact["text"]
+    assert {key: value for key, value in compact.items() if key != "text"} == {
+        key: value for key, value in original.items() if key != "text"
+    }
+    assert all(json.loads(call.args[1])["wiki_evidence"] == [compact] for call in ai.complete_json.call_args_list)
     assert "字数超限" in repair["violations"][0]
     assert any("自动修订" in event for event in events)
 

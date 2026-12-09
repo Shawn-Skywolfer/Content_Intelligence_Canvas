@@ -59,7 +59,7 @@ def test_selected_upstream_depth_changes_model_context(tmp_path):
             return "加工结果", {"provider": "mock", "model": "mock"}
 
     workflow = ContentWorkflowService(repo, None, None, AI(), None)
-    workflow._wiki_context = lambda _question, _nodes: []
+    workflow._wiki_context = lambda _question, _nodes, **kwargs: []
     result, *_ = workflow.magic(project["id"], [nodes[-1]["id"]], "提炼观点", "insight", upstream_depth=2)
     assert [node["title"] for node in prompts[0]["inherited_upstream_context"]] == ["第三层", "第二层"]
     assert result["metadata"]["inherited_upstream_depth"] == 2
@@ -112,7 +112,7 @@ def test_supported_nodes_combine_internal_wiki_and_mcp_sources(tmp_path, output_
             return [{"title": "网络报道", "url": "https://example.org", "excerpt": "外部事实", "provider": "Tavily"}]
 
     workflow = ContentWorkflowService(repo, None, None, AI(), None, Search())
-    workflow._wiki_context = lambda question, nodes: [{"chunk_id": "wiki-1", "excerpt": "内部 Wiki 证据"}]
+    workflow._wiki_context = lambda question, nodes, **kwargs: [{"chunk_id": "wiki-1", "excerpt": "内部 Wiki 证据"}]
     created, run_id, used_llm, message = workflow.magic(project["id"], [source["id"]], "综合分析", output_type, web_search=True)
     assert used_llm
     assert created["type"] == output_type

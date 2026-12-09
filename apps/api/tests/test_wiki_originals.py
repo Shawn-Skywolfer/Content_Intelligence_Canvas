@@ -93,7 +93,7 @@ def test_downstream_output_reads_originals_across_lineage_and_enforces_unconnect
     hit = KnowledgeHit("a", "doc-a", "a", (), "新检索也只有摘要", 1, (), "same.md", 1, 2, None, ())
     wiki = SimpleNamespace(gather=Mock(return_value=([hit], {})))
     workflow = ContentWorkflowService(repo, SimpleNamespace(manifest=manifest), chunks, SimpleNamespace(complete=model, complete_json=lambda *args: ({"compliant": True, "violations": []}, {})), wiki)
-    output, *_ = workflow.magic(project["id"], [selected["id"]], "润色并生成", "note", upstream_depth=0)
+    output, *_ = workflow.magic(project["id"], [selected["id"]], "润色并生成", "note", upstream_depth=2)
     assert prompts[-1]["inherited_upstream_context"] == []
     assert {r["source_id"] for r in output["metadata"]["evidence"]} == {"a", "b"}
     assert len(output["metadata"]["wiki_original_documents"]) == 2
