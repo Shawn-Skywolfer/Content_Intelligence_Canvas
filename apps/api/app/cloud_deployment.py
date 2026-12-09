@@ -93,6 +93,8 @@ def create_cloud_app() -> FastAPI:
     from app.api.workspace import router as workspace
     from app.api.settings import router as settings_router
     from app.api.analytics import router as analytics_router
+    from app.api.studio import router as studio_router
+    from app.api.system import router as system_router
     from app.repositories.analytics import checkpoint
     from fastapi.middleware.cors import CORSMiddleware
     settings = Settings.from_env()
@@ -118,6 +120,8 @@ def create_cloud_app() -> FastAPI:
     app.include_router(knowledge)
     app.include_router(workspace)
     app.include_router(settings_router)
+    app.include_router(system_router)
+    app.include_router(studio_router)
     app.include_router(analytics_router)
     atexit.register(checkpoint, settings)
     app.add_middleware(SecurityHeadersMiddleware)

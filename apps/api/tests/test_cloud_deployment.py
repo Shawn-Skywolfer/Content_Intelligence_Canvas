@@ -33,6 +33,12 @@ def test_cloud_prefix_health_login_errors_and_persistent_data(tmp_path, monkeypa
         client.auth = ("admin", "test-cloud-password")
         assert client.get("/api/projects").status_code == 200
         assert client.get("/ContentIntelligenceCanvas/api/projects").status_code == 200
+        policy = client.get("/ContentIntelligenceCanvas/api/system/policy")
+        assert policy.status_code == 200 and policy.json()["admin_managed_settings"] is False
+        assert client.get("/ContentIntelligenceCanvas/api/admin/settings/system-policy").status_code == 401
+        extracted = client.post("/ContentIntelligenceCanvas/api/studio/review/extract-file",
+                                params={"filename": "draft.md"}, content=b"# Draft")
+        assert extracted.status_code == 200 and extracted.json()["content"] == "# Draft"
         created = client.post("/ContentIntelligenceCanvas/api/projects", json={"name": "云端项目", "idea": "部署测试", "brief": ""})
         assert created.status_code == 200
         project = created.json()

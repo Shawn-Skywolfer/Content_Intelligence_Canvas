@@ -17,6 +17,8 @@ const entry = '/static' + prefix + '/';
 const now = '2026-01-01T00:00:00Z';
 const fakeKey = 'fixture-' + 'provider-credential';
 const fakePassword = 'fixture-' + 'basic-password';
+const adminPassword = 'fixture-admin-password';
+const adminToken = 'fixture-admin-token';
 const auth = Buffer.from('fixture-user:' + fakePassword).toString('base64');
 // Synthetic ZIP with energy.md and two _agent_context guides. No production Wiki files.
 const zip = Buffer.from('UEsDBBQAAAAIACWGiV2lGChwIgAAACAAAAAOAAAAd2lraS9lbmVyZ3kubWRTVnDNSy1Kr+QKLU5VKMlILcpNzFHIzc/LLMkvysxL1wMAUEsDBBQAAAAIACWGiV2pvJH6EwAAABEAAAAfAAAAd2lraS9fYWdlbnRfY29udGV4dC9vdmVydmlldy5tZFNW8C9LLSrLTC3ncs1LLUqvBABQSwMEFAAAAAgAJYaJXeVcR18aAAAAGAAAACEAAAB3aWtpL19hZ2VudF9jb250ZXh0L2RvbWFpbi1tYXAubWRTVnDJz03MzCvmcs1LLUqvVCguyS9KTE8FAFBLAQIUABQAAAAIACWGiV2lGChwIgAAACAAAAAOAAAAAAAAAAAAAACAAQAAAAB3aWtpL2VuZXJneS5tZFBLAQIUABQAAAAIACWGiV2pvJH6EwAAABEAAAAfAAAAAAAAAAAAAACAAU4AAAB3aWtpL19hZ2VudF9jb250ZXh0L292ZXJ2aWV3Lm1kUEsBAhQAFAAAAAgAJYaJXeVcR18aAAAAGAAAACEAAAAAAAAAAAAAAIABngAAAHdpa2kvX2FnZW50X2NvbnRleHQvZG9tYWluLW1hcC5tZFBLBQYAAAAAAwADANgAAAD3AAAAAAA=', 'base64');
@@ -34,6 +36,17 @@ test('CLI validates inputs and applies command-line precedence', () => {
   assert.equal(options.refreshTimeout, 5000);
   assert.equal(options.taskTimeout, 7000);
   assert.deepEqual(options.credentials, { username: 'user', password: 'pass:word' });
+  assert.equal(options.managedMode, 'auto');
+  assert.equal(options.skipStudio, false);
+  assert.equal(options.adminUser, 'admin');
+  const admin = parseOptions(['--dry-run', '--admin-password', adminPassword, '--admin-user', 'operator',
+    '--managed-mode', 'managed', '--skip-studio'], { CIC_ADMIN_PASSWORD: 'env-pass', CIC_ADMIN_USERNAME: 'env-user' });
+  assert.equal(admin.adminPassword, adminPassword);
+  assert.equal(admin.adminUser, 'operator');
+  assert.equal(admin.managedMode, 'managed');
+  assert(admin.skipStudio);
+  assert.equal(parseOptions(['--dry-run'], { CIC_ADMIN_PASSWORD: adminPassword }).adminPassword, adminPassword);
+  assert.throws(() => parseOptions(['--dry-run', '--managed-mode', 'invalid'], {}), /auto、open 或 managed/);
   assert.equal(parseOptions([], { CIC_LIVE_URL: 'http://localhost', CIC_SMOKE_WIKI_ZIP: 'env.zip' }).url.origin, 'http://localhost');
   assert.equal(parseOptions(['--dry-run'], {}).dryRun, true);
   assert.throws(() => parseOptions([], {}), /CIC_LIVE_URL/);
@@ -62,12 +75,25 @@ const outputNode = {
   metadata: { ...researchNode.metadata, source_node_ids: [researchNode.id], brief_check: { status: 'passed' } },
 };
 const edge = { id: 'edge_1', source_node_id: researchNode.id, target_node_id: outputNode.id, relation: 'context', metadata: {} };
+const draft = {
+  title: '储能技术简报', content: '保持热监测 [1]。',
+  citations: [{ index: 1, ...evidence, quote: evidence.excerpt, lines: [2, 2] }],
+};
+const revised = { ...draft, title: '修订储能技术简报', content: '持续热监测 [1]，并核对适用条件。' };
+const studioNode = { ...outputNode, id: 'node_studio', x: 860, title: draft.title, body: draft.content,
+  metadata: { studio_job_id: 'studio_compose', evidence: draft.citations } };
+const reviewResult = { verdict: 'needs_revision', summary: '补充适用条件',
+  findings: [{ severity: 'medium', category: '适用条件', issue: '条件缺失', wiki_basis: [],
+    original_excerpt: draft.content, suggestion: '补充具体条件' }] };
 
-async function mockServer(t, { failMagic = false, configure = false, browserErrors = false, managedKnowledge = false } = {}) {
+async function mockServer(t, { failMagic = false, configure = false, browserErrors = false, managedKnowledge = false,
+  managedSettings = false, failStudio = false } = {}) {
   const projects = [existingProject], sources = [existingSource], providers = [baseProvider];
   const actions = [];
   const errors = [];
   let active = baseProvider.id, refresh, research, magic;
+  let studioSaved = false;
+  const studio = new Map();
   const byId = id => providers.find(provider => provider.id === id);
   const list = (kind, items, id) => {
     const index = items.findIndex(item => item.id === id);
@@ -99,11 +125,16 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         return res.end(file);
       }
       assert(url.pathname.startsWith(prefix + '/api/'), `missing API prefix for ${url.pathname}`);
-      const path = url.pathname.slice(prefix.length + '/api'.length);
+      const incoming = url.pathname.slice(prefix.length + '/api'.length);
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks);
       const data = raw.length && req.headers['content-type']?.startsWith('application/json') ? JSON.parse(raw) : null;
+      const admin = incoming.startsWith('/admin/');
+      if (admin || (incoming.startsWith('/analytics/admin/') && incoming !== '/analytics/admin/login')) {
+        assert.equal(req.headers['x-admin-token'], adminToken);
+      }
+      const path = admin ? incoming.slice('/admin'.length) : incoming;
       const route = req.method + ' ' + path;
       switch (route) {
         case 'GET /health': return json({ status: 'ok', phase: 'fixture' });
@@ -112,9 +143,20 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'POST /usage/track': return json({ ok: true });
         case 'GET /settings/security': return json({ protect_internal_data: true });
         case 'GET /knowledge/policy': return json({ admin_managed_knowledge: managedKnowledge });
+        case 'GET /settings/system-policy':
         case 'GET /system/policy': return json({
-          admin_managed_knowledge: managedKnowledge, admin_managed_settings: false, auto_failover: false, server_mode: true,
+          admin_managed_knowledge: managedKnowledge, admin_managed_settings: managedSettings, auto_failover: managedSettings, server_mode: true,
         });
+        case 'POST /analytics/admin/login':
+          assert.equal(data.username, 'admin');
+          assert.equal(data.password, adminPassword);
+          actions.push('admin:login');
+          return json({ token: adminToken });
+        case 'GET /analytics/admin/stats':
+        case 'GET /analytics/admin/settings':
+        case 'GET /analytics/admin/storage':
+        case 'GET /analytics/admin/records': return json(null);
+        case 'GET /providers/health': return json({});
         case 'GET /settings/mcp-search': return browserErrors ? json({ detail: 'fixture 503' }, 503) : json({});
         case 'GET /content-formats': return json([]);
         case 'GET /providers': return json(providers);
@@ -142,7 +184,10 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           active = path.split('/')[2];
           actions.push(`activate:${active}`);
           return json({ provider_id: active, model_name: byId(active).model_name });
-        case 'DELETE /providers/provider_smoke': list('provider', providers, 'provider_smoke'); return json(null, 204);
+        case 'DELETE /providers/provider_smoke':
+          if (managedSettings) assert(admin);
+          list('provider', providers, 'provider_smoke');
+          return json(null, 204);
         case 'POST /providers/provider_existing/test/start':
         case 'POST /providers/provider_smoke/test/start':
           assert.equal(path.split('/')[2], active);
@@ -156,6 +201,12 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           const name = url.searchParams.get('name');
           assert.match(name, /^\[AUTOTEST-Wiki-/);
           const source = { id: 'ks_smoke', name, root_path: '/fixture/wiki', enabled: true };
+          if (managedKnowledge) {
+            assert(admin && url.searchParams.get('auto_parse') === 'true');
+            source.parse_status = 'parsing';
+            source.refresh_job = refresh = { job_id: 'refresh_1', source_id: 'ks_smoke', status: 'running' };
+            actions.push('admin:upload');
+          }
           sources.push(source);
           return json(source);
         }
@@ -164,10 +215,13 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           return json(refresh);
         case 'GET /knowledge-sources/ks_smoke/refresh/latest': return json(refresh ?? null);
         case 'GET /knowledge-sources/ks_existing/refresh/latest': return json(null);
+        case 'GET /knowledge-sources/jobs/refresh_1':
         case 'GET /knowledge-sources/refresh/jobs/refresh_1':
           refresh = { ...refresh, status: 'completed', phase: '刷新完成', processed: 1,
             report: { discovered: 1, indexed: 1, chunks_written: 2 },
             agent_context: { status: 'read', summary: '储能安全', model: byId(active).model_name } };
+          Object.assign(sources.find(source => source.id === 'ks_smoke'),
+            { parse_status: 'ready', article_count: 1, ai_summary: '储能安全', refresh_job: refresh });
           return json(refresh);
         case 'POST /knowledge/search':
           assert.equal(data.source_id, 'ks_smoke');
@@ -177,7 +231,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'POST /knowledge/original':
           assert.equal(data.source_id, 'ks_smoke');
           assert.equal(data.chunk_id, evidence.chunk_id);
-          return json({ ...evidence, text: '使用热监测。' });
+          return json({ ...evidence, text: evidence.excerpt });
         case 'GET /projects': return json(projects);
         case 'POST /projects':
           assert.match(data.name, /^\[AUTOTEST-项目-/);
@@ -190,7 +244,8 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'GET /projects/pj_smoke/assets': return json([]);
         case 'GET /projects/pj_smoke/canvas':
           return json({ id: 'canvas_1', project_id: 'pj_smoke', updated_at: now, viewport: { x: 0, y: 0, zoom: 1 },
-            nodes: magic?.status === 'completed' ? [researchNode, outputNode] : research?.status === 'completed' ? [researchNode] : [],
+            nodes: studioSaved ? [researchNode, outputNode, studioNode]
+              : magic?.status === 'completed' ? [researchNode, outputNode] : research?.status === 'completed' ? [researchNode] : [],
             edges: magic?.status === 'completed' ? [edge] : [] });
         case 'PUT /projects/pj_smoke/canvas':
           return json({ ...data, id: 'canvas_1', project_id: 'pj_smoke', updated_at: now });
@@ -219,8 +274,54 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           assert(projects.some(project => project.id === 'pj_smoke'), 'must collect logs before cleanup');
           actions.push('export:magic');
           return json({ task: { ...magic, extra: { api_key: fakeKey } }, logs: [{ detail: magic.error, metrics: { timeout_seconds: 60 } }] });
+        case 'POST /studio/compose/start':
+        case 'POST /studio/review/start':
+        case 'POST /studio/jobs/studio_review/revise': {
+          const kind = path.endsWith('/revise') ? 'revise' : path.split('/')[2];
+          assert.equal(data.provider_id, active);
+          if (kind !== 'revise') assert.deepEqual(data.source_ids, ['ks_smoke']);
+          if (kind === 'compose') {
+            assert(data.de_ai_style && data.audience && data.word_limit === 800 && data.purpose === 'executive_brief');
+          }
+          if (kind === 'review') {
+            assert.equal(data.content, draft.content);
+            assert(data.review_presets.includes('fact_check') && data.prompt);
+          }
+          const job = { job_id: 'studio_' + kind, kind, status: 'running', progress: 10 };
+          studio.set(job.job_id, job);
+          actions.push('studio:' + kind);
+          return json(job);
+        }
+        case 'GET /studio/jobs/studio_compose':
+        case 'GET /studio/jobs/studio_review':
+        case 'GET /studio/jobs/studio_revise': {
+          const job = studio.get(path.split('/').at(-1));
+          if (failStudio && job.kind === 'revise') {
+            return json(Object.assign(job, { status: 'failed', error: `${adminToken} ${adminPassword} Bearer ${fakeKey}` }));
+          }
+          return json(Object.assign(job, { status: 'completed', progress: 100,
+            result: { compose: draft, review: reviewResult, revise: revised }[job.kind] }));
+        }
+        case 'POST /studio/review/extract-file':
+          assert.equal(url.searchParams.get('filename'), 'smoke-review.md');
+          assert.match(raw.toString(), /^# 文件提取验收/);
+          actions.push('studio:extract');
+          return json({ filename: 'smoke-review.md', content: raw.toString() });
+        case 'POST /studio/compose/studio_compose/save-to-project':
+          assert.equal(data.project_id, 'pj_smoke');
+          studioSaved = true;
+          return json(studioNode);
+        case 'GET /studio/jobs/studio_compose/logs/export':
+        case 'GET /studio/jobs/studio_review/logs/export':
+        case 'GET /studio/jobs/studio_revise/logs/export':
+          actions.push('export:' + path.split('/')[3]);
+          return json({ job_id: path.split('/')[3], events: [{ detail: `${adminToken} ${adminPassword} Bearer ${fakeKey}`,
+            admin_token: adminToken }] });
         case 'DELETE /projects/pj_smoke': list('project', projects, 'pj_smoke'); return json(null, 204);
-        case 'DELETE /knowledge-sources/ks_smoke': list('source', sources, 'ks_smoke'); return json(null, 204);
+        case 'DELETE /knowledge-sources/ks_smoke':
+          if (managedKnowledge) assert(admin);
+          list('source', sources, 'ks_smoke');
+          return json(null, 204);
         case 'POST /projects/pj_smoke/nodes/node_output/summary': return json(outputNode);
         default:
           errors.push(route);
@@ -237,7 +338,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
   return { url: `http://127.0.0.1:${server.address().port}${entry}`, actions, errors, projects, sources, providers };
 }
 
-async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0) {
+async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0, skipStudio = true) {
   const dir = await mkdtemp(join(tmpdir(), 'cic-smoke-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'fixture.zip');
@@ -245,8 +346,10 @@ async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0) {
   await writeFile(path, wiki);
   let stdout, stderr, code = 0;
   try {
-    ({ stdout, stderr } = await run(process.execPath, [runFile, '--wiki-zip', path, '--out-dir', out, ...args],
-      { timeout: 90_000, env: { ...process.env, CIC_LIVE_URL: '', CIC_BASIC_AUTH: undefined, ...env } }));
+    ({ stdout, stderr } = await run(process.execPath, [runFile, '--wiki-zip', path, '--out-dir', out,
+      ...(skipStudio ? ['--skip-studio'] : []), ...args],
+    { timeout: 90_000, env: { ...process.env, CIC_LIVE_URL: '', CIC_BASIC_AUTH: undefined,
+      CIC_ADMIN_PASSWORD: undefined, CIC_ADMIN_USERNAME: undefined, ...env } }));
   } catch (error) {
     ({ stdout, stderr, code } = error);
   }
@@ -323,16 +426,48 @@ test('browser errors and business 5xx fail the report even when the workflow pas
   assert(report.issues.some(issue => issue.kind === 'console.error' && issue.detail === 'fixture console'));
   assert(report.issues.some(issue => issue.kind === 'pageerror' && issue.detail === 'fixture pageerror'));
   assert(report.issues.some(issue => issue.kind === 'api.5xx' && issue.detail.includes('/api/settings/mcp-search')));
-  assert.deepEqual(mock.actions, ['delete:project', 'delete:source']);
+  assert.deepEqual(mock.actions, ['export:magic', 'delete:project', 'delete:source']);
   assert.deepEqual(mock.errors, []);
 });
 
 test('administrator-managed knowledge policy stops the run before mutations', async t => {
   const mock = await mockServer(t, { managedKnowledge: true });
   const { report } = await fixtureRun(t, ['--url', mock.url], {}, zip, 1);
-  assert.match(report.steps.find(step => step.status === 'failed').error, /管理员托管/);
+  assert.match(report.steps.find(step => step.status === 'failed').error, /CIC_ADMIN_PASSWORD.*#\/admin/);
   assert.deepEqual(mock.actions, []);
   assert.deepEqual(mock.projects, [existingProject]);
   assert.deepEqual(mock.sources, [existingSource]);
+  assert.deepEqual(mock.errors, []);
+});
+
+test('managed admin and Studio browser flow parses Wiki, hands off draft and downloads revision', async t => {
+  const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true });
+  const { report } = await fixtureRun(t, ['--url', mock.url, '--managed-mode', 'managed'],
+    { CIC_ADMIN_PASSWORD: adminPassword }, zip, 0, false);
+  assert(report.steps.some(step => step.details?.parse_status === 'ready' && step.details?.summary_verified));
+  assert.equal(report.steps.find(step => step.details?.verdict)?.details.findings, 1);
+  assert(report.steps.some(step => step.details?.markdown_downloaded));
+  assert.deepEqual(mock.actions, ['admin:login', 'admin:upload', 'studio:compose', 'studio:extract', 'studio:review',
+    'studio:revise', 'delete:project', 'delete:source']);
+  assert.deepEqual(mock.errors, []);
+});
+
+test('revision failure exports redacted Studio logs before managed cleanup', async t => {
+  const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true, configure: true, failStudio: true });
+  const { report, out, raw, stdout } = await fixtureRun(t,
+    ['--url', mock.url, '--admin-password', adminPassword, '--model-mode', 'configure'], {
+      CIC_BASIC_AUTH: 'fixture-user:' + fakePassword,
+      CIC_TEST_PROVIDER_URL: 'http://model.invalid/v1', CIC_TEST_MODEL: 'fixture-thinking',
+      CIC_TEST_API_KEY: fakeKey, CIC_TEST_CONTEXT_WINDOW: '65536', CIC_TEST_REASONING_MODE: 'thinking',
+      CIC_TEST_STREAM: 'true', CIC_TEST_PROVIDER_INTERNAL: 'true',
+    }, zip, 1, false);
+  const studioLogs = report.diagnostics.map(item => item.file).filter(file => file?.startsWith('studio_'));
+  assert.deepEqual(studioLogs, ['studio_compose-log.json', 'studio_review-log.json', 'studio_revise-log.json']);
+  const log = await readFile(join(out, 'studio_revise-log.json'), 'utf8');
+  assert.match(log, /已隐藏/);
+  for (const secret of [adminPassword, adminToken, fakeKey]) assert(![log, raw, stdout].some(text => text.includes(secret)));
+  assert(mock.actions.indexOf('export:studio_revise') < mock.actions.indexOf('delete:source'));
+  assert.deepEqual(mock.actions.slice(-2), ['activate:provider_existing', 'delete:provider']);
+  assert.deepEqual(mock.providers, [baseProvider]);
   assert.deepEqual(mock.errors, []);
 });
