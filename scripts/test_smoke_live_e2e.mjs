@@ -38,7 +38,7 @@ test('CLI validates inputs and applies command-line precedence', () => {
   assert.deepEqual(options.credentials, { username: 'user', password: 'pass:word' });
   assert.equal(options.managedMode, 'auto');
   assert.equal(options.skipStudio, false);
-  assert.equal(options.adminUser, 'admin');
+  assert.equal(options.adminUser, 'Admin');
   const admin = parseOptions(['--dry-run', '--admin-password', adminPassword, '--admin-user', 'operator',
     '--managed-mode', 'managed', '--skip-studio'], { CIC_ADMIN_PASSWORD: 'env-pass', CIC_ADMIN_USERNAME: 'env-user' });
   assert.equal(admin.adminPassword, adminPassword);
@@ -148,7 +148,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           admin_managed_knowledge: managedKnowledge, admin_managed_settings: managedSettings, auto_failover: managedSettings, server_mode: true,
         });
         case 'POST /analytics/admin/login':
-          assert.equal(data.username, 'admin');
+          assert.equal(data.username, 'Admin');
           assert.equal(data.password, adminPassword);
           actions.push('admin:login');
           return json({ token: adminToken });

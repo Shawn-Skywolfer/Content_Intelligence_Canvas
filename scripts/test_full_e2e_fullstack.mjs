@@ -29,7 +29,7 @@ async function configureManaged(stack) {
   try {
     const page = await browser.newPage({ locale: 'zh-CN' });
     await page.goto(stack.url + '/#/admin');
-    await label(page, '用户名').fill('admin');
+    assert.equal(await label(page, '用户名').inputValue(), 'Admin');
     await label(page, '密码').fill(fixturePassword);
     const login = await response(page, '/api/analytics/admin/login', 'POST', () => button(page, '登录').click());
     await tab(page, '模型与系统托管').click();

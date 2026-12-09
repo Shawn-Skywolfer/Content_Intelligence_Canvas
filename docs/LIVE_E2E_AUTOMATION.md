@@ -39,10 +39,9 @@ echo "$?"
 
 ### 验收管理员托管部署
 
-使用同一入口和 Wiki 参数，从授权来源注入后台账号和密码。账号默认 `admin`，区分大小写。部署仍使用应用初始账号 `Admin` 时，按下列示例指定。
+使用同一入口和 Wiki 参数，从授权来源注入后台密码。账号默认 `Admin`，区分大小写。部署使用自定义账号时，设置 `CIC_ADMIN_USERNAME` 或传入 `--admin-user`。
 
 ```powershell
-$env:CIC_ADMIN_USERNAME = 'Admin'
 $env:CIC_ADMIN_PASSWORD = Read-Host '管理员密码' -MaskInput
 try {
     node scripts/smoke_live_e2e.mjs --managed-mode managed --model-mode existing --cleanup true
@@ -100,7 +99,7 @@ echo "$smoke_status"
 | `--search-query` | 覆盖检索问题和项目主题。默认按 Wiki 领域摘要构造问题，缺少摘要时使用储能通用问题。 |
 | `--refresh-timeout` / `--task-timeout` | Wiki 刷新默认 300 秒，检索、快速研究、白板以及每轮撰写、审核和修订默认各 600 秒。 |
 | `--managed-mode auto\|open\|managed` | 默认 `auto` 探测策略，提供管理员密码时可在开放部署走后台入口。 `open` 强制走传统设置流程，适用于允许普通用户配置的实例。 `managed` 强制登录后台。 |
-| `--admin-user` / `CIC_ADMIN_USERNAME` | 管理员账号，默认 `admin`。 |
+| `--admin-user` / `CIC_ADMIN_USERNAME` | 管理员账号，默认 `Admin`。 |
 | `--admin-password` / `CIC_ADMIN_PASSWORD` | 管理员口令，推荐用环境变量注入。 |
 | `--skip-studio` | 只执行 Wiki、研究和白板流程，兼容未部署撰写和审核的版本。 |
 | `--headless false` | 打开可见浏览器，便于现场观察。默认后台运行。 |
@@ -116,7 +115,7 @@ echo "$smoke_status"
 
 自测使用生产前端和合成业务 HTTP 接口检查部署前缀、登录、任务成功与失败、日志脱敏及清理。全栈套件使用同一份 `apps/web/dist`、真实 FastAPI 与 Chromium，由独立环回地址上的 OpenAI 兼容服务回复合成内容。测试运行不需要外网模型或 API Key，会自行生成 Wiki ZIP 和 DOCX、使用临时数据目录，并在退出时关闭服务和浏览器。
 
-先安装项目 Python 依赖及前端依赖。全栈脚本默认使用 `apps/api/.venv` 中的 Python，缺省时从 PATH 查找 `python`。使用已有虚拟环境时，将 `CIC_E2E_PYTHON` 设为该环境的 Python 可执行文件路径。
+先安装项目 Python 依赖及前端依赖。全栈脚本优先使用 `CIC_E2E_PYTHON`，其次检查当前工作区的 `apps/api/.venv`。Git worktree 在本地虚拟环境缺失时会检查主仓的 `apps/api/.venv`，最后从 PATH 查找 `python`。
 
 ```sh
 npm --prefix apps/web run build

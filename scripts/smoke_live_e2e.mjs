@@ -26,7 +26,7 @@ const help = `用法：node scripts/smoke_live_e2e.mjs --url <部署入口> [选
   --out-dir <dir>                  默认系统临时目录
   --basic-auth <user:pass>          CIC_BASIC_AUTH，建议使用环境变量
   --admin-password <pass>          CIC_ADMIN_PASSWORD，托管验收所需
-  --admin-user <user>              CIC_ADMIN_USERNAME，默认 admin
+  --admin-user <user>              CIC_ADMIN_USERNAME，默认 Admin
   --managed-mode auto|open|managed 默认 auto；open 走旧版开放入口
   --skip-studio                    仅运行知识检索、研究和白板流程
   --refresh-timeout <秒>           默认 300
@@ -96,7 +96,7 @@ export function parseOptions(args, env = process.env) {
     cleanup: bool(values.cleanup ?? 'true', '--cleanup'), outDir: values['out-dir'],
     credentials: auth && { username: auth.slice(0, colon), password: auth.slice(colon + 1) },
     adminPassword: values['admin-password'] ?? env.CIC_ADMIN_PASSWORD,
-    adminUser: values['admin-user'] ?? env.CIC_ADMIN_USERNAME ?? 'admin',
+    adminUser: values['admin-user'] ?? env.CIC_ADMIN_USERNAME ?? 'Admin',
     managedMode, skipStudio: values['skip-studio'] ?? false,
     wikiZip: resolve(values['wiki-zip'] ?? env.CIC_SMOKE_WIKI_ZIP ?? defaultWiki),
     refreshTimeout: 1000 * integer(values['refresh-timeout'] ?? '300', '--refresh-timeout', 1, 7200),

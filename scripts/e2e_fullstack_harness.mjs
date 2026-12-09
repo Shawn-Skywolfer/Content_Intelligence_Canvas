@@ -5,7 +5,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -131,9 +131,22 @@ async function startModel(t) {
 }
 
 function pythonPath() {
+  if (process.env.CIC_E2E_PYTHON) return process.env.CIC_E2E_PYTHON;
   const script = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
-  const local = join(apiDir, '.venv', ...script);
-  return process.env.CIC_E2E_PYTHON || (existsSync(local) ? local : 'python');
+  const relative = join('apps', 'api', '.venv', ...script);
+  const local = join(repository, relative);
+  if (existsSync(local)) return local;
+
+  let commonDir;
+  try {
+    commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: repository, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
+    }).trim();
+  } catch {
+    return 'python';
+  }
+  const primary = join(dirname(resolve(repository, commonDir)), relative);
+  return existsSync(primary) ? primary : 'python';
 }
 
 function fixtures(python, directory) {
@@ -163,7 +176,7 @@ async function startApi(t, python, directory) {
     cwd: apiDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, DATA_DIR: join(directory, 'data'), CIC_SERVER_MODE: '1',
       CIC_ADMIN_MANAGED_SETTINGS: 'false', CIC_ADMIN_MANAGED_KNOWLEDGE: 'false', CIC_AUTO_FAILOVER: 'false',
-      CIC_ANALYTICS_ADMIN_USER: 'admin', CIC_ANALYTICS_ADMIN_PASS: fixturePassword,
+      CIC_ANALYTICS_ADMIN_USER: 'Admin', CIC_ANALYTICS_ADMIN_PASS: fixturePassword,
       CIC_PROVIDER_COOLDOWN_SECONDS: '0', PYTHONIOENCODING: 'utf-8' },
   });
   let output = '', failure;
