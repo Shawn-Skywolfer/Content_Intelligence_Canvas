@@ -2,9 +2,9 @@
 
 ## 1. 一键脚本使用手册
 
-脚本用 Chromium 打开已部署工作台，依次检查工作台与统计后台、默认模型短文本实测、Wiki 上传和刷新、RAG 答案和原文溯源、快速研究、白板下游生成与简报核对。检索与任务断言使用工作台对应的业务 API。后台检查覆盖 `#/admin` 的页面渲染，运行时无需统计后台密码。
+脚本用 Chromium 验证模型短文本实测、Wiki 上传与解析、知识检索与原文溯源、项目绑定、快速研究、白板共创和简报核对。随后用同一 Wiki 撰写成稿、回查引用、保存到项目白板、转入审核，验证文件提取、分级意见、修订和 Markdown 下载。
 
-请选择允许在「设置 → 知识源」上传 Wiki 的验收实例。若部署启用了管理员托管知识库，脚本在健康检查阶段退出。工作台提供项目知识库绑定时，脚本将本次上传的 Wiki 设为测试项目唯一关联的知识源。
+默认探测系统和知识库托管策略。开放部署可通过工作台的「设置」完成模型和知识源操作。托管部署使用独立的管理员登录，在 `#/admin` 检查策略、模型池和 Wiki 解析结果。开启技术设置托管时还会检查工作台已隐藏「设置」入口。
 
 在仓库根目录使用 Node.js 22.12+。首次在当前机器安装仓库锁定的依赖和 Chromium。
 
@@ -36,6 +36,33 @@ export CIC_SMOKE_WIKI_ZIP='D:/Wiki/wiki-2026113-.zip'
 node scripts/smoke_live_e2e.mjs --model-mode existing --refresh-timeout 300 --task-timeout 600
 echo "$?"
 ```
+
+### 验收管理员托管部署
+
+使用同一入口和 Wiki 参数，从授权来源注入后台密码。账号默认 `Admin`，区分大小写。部署使用自定义账号时，设置 `CIC_ADMIN_USERNAME` 或传入 `--admin-user`。
+
+```powershell
+$env:CIC_ADMIN_PASSWORD = Read-Host '管理员密码' -MaskInput
+try {
+    node scripts/smoke_live_e2e.mjs --managed-mode managed --model-mode existing --cleanup true
+} finally {
+    Remove-Item Env:CIC_ADMIN_PASSWORD -ErrorAction SilentlyContinue
+}
+```
+
+也可省略 `--managed-mode managed`，由脚本根据两个公开策略接口选择入口。生产模型验收会产生真实调用。使用已获准处理测试 Wiki 的模型，并确保撰写和审核可选到相应模型。
+
+### 复用已解析 Wiki 巡检前台
+
+通过工作台入口运行以下命令，即可用普通会话完成巡检。脚本从公开列表中选择已启用且解析状态为 `ready` 的 Wiki，并优先选择健康的默认内部模型，否则选择列表中首个健康的内部模型。
+
+```powershell
+node scripts/smoke_live_e2e.mjs --url 'https://digitalpower.beta.huawei.com/static/ContentIntelligenceCanvas/' --reuse-wiki --existing-source 'wiki-2026113-' --word-limit 1500
+```
+
+可按 ID、完整名称或唯一名称前缀选择 Wiki。如果只有一个就绪知识源，可只指定 `--reuse-wiki`。复用模式适用于托管和开放部署，通过前台执行知识检索与原文回读、项目快速研究、白板共创、撰写与保存、审核修订及 Markdown 导出。此模式使用现有模型和 Wiki，默认清理本次创建的项目并结束本次残留任务。
+
+知识检索优先启动异步任务并轮询进度，每次请求只等待任务确认或状态返回。旧版服务缺少异步接口时回退到同步检索，仍受部署网关读超时限制。
 
 ### 使用临时模型配置
 
@@ -81,24 +108,33 @@ echo "$smoke_status"
 | --- | --- |
 | `--url` / `CIC_LIVE_URL` | 部署的工作台入口，线上执行必填。脚本从页面实际发出的健康请求取得 API 前缀。 |
 | `--wiki-zip` / `CIC_SMOKE_WIKI_ZIP` | 外部 ZIP 路径，Windows 默认 `D:\Wiki\wiki-2026113-.zip`，亦可用包含 Markdown 的合成 ZIP。 |
+| `--reuse-wiki` / `--existing-source <name\|id>` | 使用现有 Wiki 和健康的内部模型，无需本地 ZIP 或后台口令。指定知识源也会启用复用模式。 |
 | `--search-query` | 覆盖检索问题和项目主题。默认按 Wiki 领域摘要构造问题，缺少摘要时使用储能通用问题。 |
-| `--refresh-timeout` / `--task-timeout` | 刷新默认 300 秒，检索、快速研究和白板任务各默认 600 秒。 |
+| `--word-limit` | 撰写字数上限，默认 1500。 |
+| `--refresh-timeout` / `--task-timeout` | Wiki 刷新默认 300 秒，检索、快速研究、白板以及每轮撰写、审核和修订默认各 600 秒。 |
+| `--managed-mode auto\|open\|managed` | 默认 `auto` 探测策略。使用上传流程时，`open` 走传统设置，`managed` 走后台登录。 |
+| `--admin-user` / `CIC_ADMIN_USERNAME` | 管理员账号，默认 `Admin`。 |
+| `--admin-password` / `CIC_ADMIN_PASSWORD` | 管理员口令，推荐用环境变量注入。 |
+| `--skip-studio` | 只执行 Wiki、研究和白板流程，兼容未部署撰写和审核的版本。 |
 | `--headless false` | 打开可见浏览器，便于现场观察。默认后台运行。 |
 | `--cleanup false` | 保留本次项目、知识源和临时模型配置以供复核；如用了 `configure`，本次模型也会保留为默认配置，除非另有操作切换。 |
 | `--out-dir` | 指定独立报告目录。默认每次建立系统临时目录，仓库内可使用已被 Git 忽略的 `release-artifacts/smoke-reports/<运行名>`。 |
 | `--dry-run` | 在本地读取 ZIP 目录并验证浏览器文件表单可选中原文件。浏览器停留在本地空白页，不发上传请求。 |
 
-终端退出码 `0` 表示通过，`1` 表示参数、流程、截图、清理或浏览器/API 检查失败。打开 `report.md` 看步骤、耗时与截图，自动化汇总可读 `report.json`。白板任务提交后如失败，脚本在清理前通过任务日志接口导出 `magic_*-log.json`。报告会隐藏已知凭据，截图和日志仍可能呈现内部项目、Wiki 衍生内容或供应商诊断信息。ZIP、报告、日志、截图与密钥均应留在授权的本地或内网存储。
+终端退出码 `0` 表示通过，`1` 表示参数、流程、截图、清理或浏览器/API 检查失败。打开 `report.md` 看步骤、耗时与截图，自动化汇总可读 `report.json`。运行失败时，脚本在清理前导出已提交的白板任务 `magic_*-log.json` 和撰写、审核或修订任务 `studio_*-log.json`。报告会隐藏已知凭据，截图和日志仍可能呈现内部项目、Wiki 衍生内容或供应商诊断信息。ZIP、报告、日志、截图与密钥均应留在授权的本地或内网存储。
 
-默认清理按本次唯一名称及已知 ID 删除项目和知识源。在 `configure` 模式下，如果临时模型仍是当前默认，清理会先恢复原默认，再删除临时模型。如果其他人已切换默认，清理会保留其选择。超时后，脚本给刷新和研究额外的有界时间来结束；如仍在运行，会在报告中给出需要复核的记录。现有删除接口只移除知识源登记和索引，已导入服务器的 Markdown 副本仍在部署数据目录 `uploads/wiki` 下，按该部署的文件留存流程处理。
+默认清理按本次唯一名称及已知 ID 删除项目和新上传的知识源。后台登录后，Wiki 和模型使用对应的管理员删除接口。在 `configure` 模式下，如果临时模型仍是当前默认，清理会先恢复原默认，再删除临时模型。如果其他人已切换默认，清理会保留其选择。超时后，脚本会取消仍在运行的本次异步检索、白板和 Studio 任务，并给刷新和研究有界时间结束。复用模式还会暂停处于可暂停阶段的超时研究。开放接口删除知识源登记和索引后，导入的 Markdown 副本按部署的文件留存流程处理。
 
 ### 本地自测与真实 ZIP 预检
 
-自测通过环回地址提供生产构建后的前端和合成 HTTP 接口，覆盖部署前缀、浏览器交互、Basic Auth、任务成功和失败、日志脱敏、清理与模型恢复。生产前端构建目录是 `apps/web/dist`。
+自测使用生产前端和合成业务 HTTP 接口检查部署前缀、登录、任务成功与失败、日志脱敏及清理。全栈套件使用同一份 `apps/web/dist`、真实 FastAPI 与 Chromium，由独立环回地址上的 OpenAI 兼容服务回复合成内容。测试运行不需要外网模型或 API Key，会自行生成 Wiki ZIP 和 DOCX、使用临时数据目录，并在退出时关闭服务和浏览器。
+
+先安装项目 Python 依赖及前端依赖。全栈脚本优先使用 `CIC_E2E_PYTHON`，其次检查当前工作区的 `apps/api/.venv`。Git worktree 在本地虚拟环境缺失时会检查主仓的 `apps/api/.venv`，最后从 PATH 查找 `python`。
 
 ```sh
 npm --prefix apps/web run build
 node --test scripts/test_smoke_live_e2e.mjs
+node --test scripts/test_full_e2e_fullstack.mjs
 node scripts/smoke_live_e2e.mjs --dry-run --wiki-zip 'D:/Wiki/wiki-2026113-.zip'
 ```
 
@@ -109,7 +145,7 @@ node scripts/smoke_live_e2e.mjs --dry-run --wiki-zip 'D:/Wiki/wiki-2026113-.zip'
 ```text
 请用 Browser Use 对内容智能工作台做一次主观盲测。入口是 <CIC_LIVE_URL>，E2E 报告是 <report.md 路径>，仅可使用本次 [AUTOTEST-项目-…] 和 [AUTOTEST-Wiki-…]。先在 1440×900 巡检，再用 1280×720 复查易拥挤区域。沿实际用户路径操作，先记录观察再参考脚本截图。若测试记录已清理，使用报告截图并将无法现场复验的条目标为“未覆盖”。无需重新上传 Wiki、改模型、删除内容或读取无关项目。测试不会新增模型调用或向外部站点发送资料。
 
-逐项检查以下 10 项。
+逐项检查以下 13 项。
 1. 首页加载后的品牌、导航和建项目入口是否有清晰层次；加载与空状态是否易理解。
 2. 项目填写区在长中文主题、名称与简报下会不会截断、互相遮挡或引发布局跳动。
 3. 切换至快速研究后，项目上下文、已选知识源和简报是否容易辨认。
@@ -120,6 +156,9 @@ node scripts/smoke_live_e2e.mjs --dry-run --wiki-zip 'D:/Wiki/wiki-2026113-.zip'
 8. AI 共创面板的节点类型、Prompt 输入和提交按钮是否容易发现，禁用状态是否可理解。
 9. AI 任务监测的展开、状态标签、进度和定位结果是否清晰；已有失败样例时查看日志入口。
 10. 用 Tab、Shift+Tab、Enter 验证导航和关键控件的焦点可见性、顺序与键盘可操作性；观察弹层关闭后的焦点位置。
+11. 在「内容撰写」检查体裁、读者、方向、字数和「去 AI 味」是否清楚，确认权威 Wiki 与脱敏模型选项容易辨认。通过已有成稿检查引用角标、路径和逐字摘录，以及保存白板和转审核操作的反馈。
+12. 在「内容审核」检查转入文稿与 Wiki 的保留状态、文件类型提示、审核预设、分级意见和依据展开。已有修订稿时检查引文及导出按钮的可发现性。
+13. 用管理员会话检查 `#/admin` 的「模型与系统托管」及「知识库管理」。观察模型优先级、数据边界、Wiki 解析状态、词条数和领域摘要。在普通会话检查侧栏和 `#/settings` 的跳转提示。已留存故障样例时记录热切换横幅和换模型续跑控件的可见性。
 
 输出一张表，每项写“通过 / 待改 / 未覆盖”、视口、复现操作、实际表现和截图编号。优先描述会阻断操作或让用户误判状态的问题。截图只取必要区域，遮掉内部正文和凭据。最后列出最多三个优先修复的问题；无证据的项目写未覆盖。
 ```

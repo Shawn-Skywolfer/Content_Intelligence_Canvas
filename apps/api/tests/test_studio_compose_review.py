@@ -103,6 +103,31 @@ def test_compose_two_wikis_validates_citations_and_resumes_draft_checks(studio, 
     assert response.json()["body"] == draft["content"]
 
 
+def test_compose_length_check_only_sends_cited_wiki_evidence(studio, monkeypatch):
+    client, container = studio
+    evidence_by_call = []
+
+    def model(_system, raw, _provider):
+        data = json.loads(raw)
+        if "question" in data:
+            return '{"queries":[]}', {}
+        evidence_by_call.append({doc["source_id"] for doc in data["wiki_evidence"]})
+        draft = {
+            "title": "指标", "content": "供电限制 70 W[1]。",
+            "citations": [citation(1, "a", "功率限制为 70 W。")],
+        }
+        if "draft" not in data:
+            draft["content"] = "篇幅超长" * 12 + draft["content"]
+        return json.dumps(draft), {}
+
+    monkeypatch.setattr(container.ai, "_complete_for_provider", model)
+    job = wait(client, client.post("/api/studio/compose/start", json=compose_values(word_limit=20)))
+    assert job["status"] == "completed", job
+    assert evidence_by_call == [{"a", "b"}, {"a"}]
+    saved = container.workspace.get_studio_job(job["job_id"])["context_snapshot"]
+    assert saved["completed_draft"] == job["result"]
+
+
 def test_review_and_revision_reuse_original_read_and_keep_verified_evidence(studio, monkeypatch):
     client, container = studio
     calls = []

@@ -7,7 +7,11 @@ import tempfile
 import os
 import shutil
 import subprocess
+import threading
+import uuid
+from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import Response
@@ -19,18 +23,28 @@ from app.schemas.knowledge import (
     CreateKnowledgeSourceRequest,
     KnowledgeSourceResponse,
     SearchHitResponse,
+    SearchJobResponse,
     SearchRequest,
     SearchResponse,
 )
 from app.services.knowledge.indexer import source_id_for_path
 from app.services.knowledge.originals import WikiOriginalReader
+from app.services.knowledge.wiki_reasoning import WikiNoEvidenceError
 from pydantic import BaseModel, Field
 
+from app.services.ai.cancellation import CancellationToken, OperationCancelled, cancellation_scope
+from app.services.ai.gateway import provider_task_scope
+from app.services.ai.provider_health import MODEL_WAIT_STAGES, friendly_model_error
 from app.services.knowledge.source_path import clean_local_path, repair_source_path
 from app.services.analytics_auth import require_analytics_admin
 
 router = APIRouter(prefix="/api", tags=["knowledge"])
 admin_only = [Depends(require_analytics_admin)]
+_search_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_search_tokens: dict[str, CancellationToken] = {}
+_search_lock = threading.Lock()
+_MAX_SEARCH_JOBS = 64
+_MAX_RUNNING_SEARCHES = 8
 
 
 @router.get("/knowledge/policy")
@@ -361,35 +375,48 @@ def get_refresh_job(job_id: str) -> dict:
 
 @router.post("/knowledge/search", response_model=SearchResponse)
 def search(request: SearchRequest) -> SearchResponse:
-    source = get_container().manifest.get_source(request.source_id)
-    if not source or not source["enabled"]:
-        raise HTTPException(404, "Knowledge source not found")
-    reasoning = get_container().wiki_reasoning
+    _require_enabled_search_source(request.source_id)
     try:
-        hits, planning_trace = reasoning.gather(
-            request.source_id,
-            request.query,
-            top_k=request.top_k,
-            search_options={
-                "lexical_weight": request.lexical_weight,
-                "semantic_weight": request.semantic_weight,
-                "wikilink_enabled": request.wikilink_enabled,
-                "wikilink_weight": request.wikilink_weight,
-                "max_per_document": request.max_per_document,
-            },
-        )
-        answer, hits, trace = reasoning.answer(
-            request.query, hits, top_k=request.top_k,
-            agent_context=planning_trace.get("agent_context"),
-        )
+        answer, hits, trace = _search(get_container().wiki_reasoning, request)
     except PermissionError as exc:
         raise HTTPException(403, f"模型尚未获准读取内部 Wiki：{exc}。请在设置中确认数据保护选项") from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(502, f"模型检索失败：{exc}") from exc
+    return _search_response(request.query, answer, hits, trace)
+
+
+def _require_enabled_search_source(source_id: str) -> None:
+    source = get_container().manifest.get_source(source_id)
+    if not source or not source["enabled"]:
+        raise HTTPException(404, "Knowledge source not found")
+
+
+def _search(reasoning, request: SearchRequest, on_answer=None):
+    hits, planning_trace = reasoning.gather(
+        request.source_id,
+        request.query,
+        top_k=request.top_k,
+        search_options={
+            "lexical_weight": request.lexical_weight,
+            "semantic_weight": request.semantic_weight,
+            "wikilink_enabled": request.wikilink_enabled,
+            "wikilink_weight": request.wikilink_weight,
+            "max_per_document": request.max_per_document,
+        },
+    )
+    if on_answer:
+        on_answer()
+    return reasoning.answer(
+        request.query, hits, top_k=request.top_k,
+        agent_context=planning_trace.get("agent_context"),
+    )
+
+
+def _search_response(query, answer, hits, trace) -> SearchResponse:
     return SearchResponse(
-        query=request.query,
+        query=query,
         answer=answer,
         provider_name=trace["provider"],
         model_name=trace["model"],
@@ -409,6 +436,101 @@ def search(request: SearchRequest) -> SearchResponse:
             "debug": hit.debug,
         }) for hit in hits],
     )
+
+
+def _run_search_job(job_id, reasoning, request, provider, token) -> None:
+    def update(**changes):
+        with _search_lock:
+            job = _search_jobs.get(job_id)
+            if job and job["status"] == "running":
+                job.update(changes)
+
+    def on_answer():
+        token.check()
+        update(progress=65, phase="生成回答", detail="模型正在根据 Wiki 原始证据生成回答", wait_seconds=0)
+
+    def on_switch(_replacement, notice):
+        update(failover_notice=notice, wait_seconds=0)
+
+    def telemetry(_detail, metrics, _level):
+        if metrics.get("stage") in MODEL_WAIT_STAGES:
+            update(wait_seconds=int(metrics.get("elapsed_seconds") or 0))
+
+    token.on_telemetry = telemetry
+    try:
+        with cancellation_scope(token), provider_task_scope(provider, on_switch):
+            token.check()
+            answer, hits, trace = _search(reasoning, request, on_answer)
+        result = _search_response(request.query, answer, hits, trace)
+        with _search_lock:
+            token.check()
+            _search_jobs[job_id].update(status="completed", progress=100, phase="检索完成",
+                                        detail="已生成回答与引用证据", result=result, wait_seconds=0)
+    except Exception as exc:
+        if isinstance(exc, PermissionError):
+            message = "模型尚未获准读取内部 Wiki，请选择获准处理内部数据的模型"
+        elif isinstance(exc, (OperationCancelled, WikiNoEvidenceError)):
+            message = str(exc)
+        else:
+            message = friendly_model_error(exc, fallback="知识检索未完成，请稍后重试或选择其他模型。")
+        update(status="failed", phase="检索失败", detail=message, error=message, wait_seconds=0)
+    finally:
+        with _search_lock:
+            _search_tokens.pop(job_id, None)
+            _search_jobs.move_to_end(job_id)
+
+
+@router.post("/knowledge/search/start", response_model=SearchJobResponse)
+def start_search(request: SearchRequest, provider_id: str | None = None) -> dict:
+    _require_enabled_search_source(request.source_id)
+    container = get_container()
+    try:
+        provider = container.ai.select_provider(provider_id)
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    token = CancellationToken()
+    job_id = f"search_{uuid.uuid4().hex}"
+    started = {
+        "job_id": job_id, "source_id": request.source_id, "query": request.query, "status": "running",
+        "progress": 5, "phase": "检索 Wiki", "detail": "模型正在规划检索并读取 Wiki 证据",
+    }
+    with _search_lock:
+        if len(_search_tokens) >= _MAX_RUNNING_SEARCHES:
+            raise HTTPException(429, "知识检索任务较多，请稍后重试")
+        if len(_search_jobs) >= _MAX_SEARCH_JOBS:
+            oldest_finished = next(key for key in _search_jobs if key not in _search_tokens)
+            del _search_jobs[oldest_finished]
+        _search_jobs[job_id] = dict(started)
+        _search_tokens[job_id] = token
+    try:
+        threading.Thread(target=_run_search_job, args=(job_id, container.wiki_reasoning, request, provider, token),
+                         name=f"wiki-search-{job_id[-8:]}", daemon=True).start()
+    except RuntimeError as exc:
+        with _search_lock:
+            del _search_jobs[job_id]
+            del _search_tokens[job_id]
+        raise HTTPException(503, "暂时无法启动知识检索，请稍后重试") from exc
+    return started
+
+
+@router.get("/knowledge/search/jobs/{job_id}", response_model=SearchJobResponse)
+def get_search_job(job_id: str) -> dict:
+    with _search_lock:
+        if job_id not in _search_jobs:
+            raise HTTPException(404, "检索任务不存在或应用已重启")
+        return dict(_search_jobs[job_id])
+
+
+@router.post("/knowledge/search/jobs/{job_id}/cancel", response_model=SearchJobResponse)
+def cancel_search_job(job_id: str) -> dict:
+    with _search_lock:
+        if job_id not in _search_jobs:
+            raise HTTPException(404, "检索任务不存在或应用已重启")
+        job = _search_jobs[job_id]
+        if job["status"] == "running":
+            _search_tokens[job_id].cancel()
+            job.update(phase="正在取消", detail="已请求取消知识检索")
+        return dict(job)
 
 
 class WikiOriginalRequest(BaseModel):

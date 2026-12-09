@@ -107,6 +107,21 @@ export type SearchOptions = {
   top_k: number; lexical_weight: number; semantic_weight: number; wikilink_enabled: boolean;
   wikilink_weight: number; max_per_document: number;
 };
+
+export type SearchResult = { query: string; hits: Hit[]; answer: string; provider_name: string; model_name: string };
+export type KnowledgeSearchJob = {
+  job_id: string;
+  source_id: string;
+  query: string;
+  status: "running" | "completed" | "failed";
+  progress: number;
+  phase: string;
+  detail: string;
+  wait_seconds: number;
+  failover_notice: string | null;
+  error: string | null;
+  result: SearchResult | null;
+};
 export type ResearchJob = {
   job_id: string; project_id: string; status: "running" | "completed" | "failed" | "paused";
   progress: number; phase: string; detail: string; error?: string;
@@ -368,9 +383,14 @@ export const api = {
   startRefresh: (sourceId: string) => request<RefreshJob>(`/api/knowledge-sources/${sourceId}/refresh/start`, { method: "POST" }),
   getRefreshJob: (jobId: string) => request<RefreshJob>(`/api/knowledge-sources/refresh/jobs/${jobId}`),
   latestRefresh: (sourceId: string) => request<RefreshJob | null>(`/api/knowledge-sources/${sourceId}/refresh/latest`),
-  search: (sourceId: string, query: string, options: SearchOptions) => request<{ query: string; hits: Hit[]; answer: string; provider_name: string; model_name: string }>("/api/knowledge/search", {
+  search: (sourceId: string, query: string, options: SearchOptions) => request<SearchResult>("/api/knowledge/search", {
     method: "POST", body: JSON.stringify({ source_id: sourceId, query, ...options }),
   }),
+  startKnowledgeSearch: (sourceId: string, query: string, options: SearchOptions, providerId?: string) =>
+    request<KnowledgeSearchJob>(`/api/knowledge/search/start${providerId ? `?provider_id=${encodeURIComponent(providerId)}` : ""}`, {
+      method: "POST", body: JSON.stringify({ source_id: sourceId, query, ...options }),
+    }),
+  getKnowledgeSearchJob: (jobId: string) => request<KnowledgeSearchJob>(`/api/knowledge/search/jobs/${encodeURIComponent(jobId)}`),
   chunkDetail: (chunkId: string) => request<ChunkDetail>(`/api/knowledge/chunks/${chunkId}`),
 
   listProjects: () => request<Project[]>("/api/projects"),

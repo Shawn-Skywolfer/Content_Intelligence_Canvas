@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 from pydantic import BaseModel, Field
 
 from app.services.ai.cancellation import check_cancelled, current_token
+from app.services.ai.gateway import completion_scope
 from app.services.brief_constraints import hard_violations
 from app.services.knowledge.originals import WikiOriginalReader
 from app.services.knowledge.wiki_mapreduce import prepare_wiki_evidence
@@ -247,14 +248,34 @@ class StudioService:
         if limit := values.get("word_limit"):
             if self._over_limit(draft["content"], limit, values["language"]):
                 report(85, "核对篇幅", "正文超过字数上限，正在压缩并保留引用")
-                repaired = compose_result(self._complete(
-                    system + f"压缩已完成草稿，严格控制在 {limit} 字内，英文按单词数计。",
-                    {**data, "draft": draft},
-                ), originals)
+                evidence = self._compression_evidence(data["wiki_evidence"], draft.get("citations", []))
+                with completion_scope("brief_review"):
+                    payload = self._complete(
+                        system + f"压缩已完成草稿，严格控制在 {limit} 字内，英文按单词数计。",
+                        {**data, "wiki_evidence": evidence, "draft": draft},
+                    )
+                repaired = compose_result(payload, originals)
                 if self._over_limit(repaired["content"], limit, values["language"]):
                     raise ValueError("正文仍超过字数上限。已保存草稿，可换用其他模型继续压缩。")
+                checkpoint(completed_draft=repaired)
                 return repaired
         return draft
+
+    @staticmethod
+    def _compression_evidence(evidence, citations):
+        if not citations:
+            return [
+                {key: doc[key] for key in ("source_id", "path", "title", "chunk_id") if key in doc}
+                | {"text": doc["text"][:600]}
+                for doc in evidence[:3]
+            ]
+        chunks = {row["chunk_id"] for row in citations if row.get("chunk_id")}
+        paths = {(row["source_id"], row["path"]) for row in citations if row.get("source_id") and row.get("path")}
+        return [
+            doc for doc in evidence
+            if doc.get("chunk_id") in chunks or chunks.intersection(doc.get("related_chunk_ids", []))
+            or (doc.get("source_id"), doc.get("path")) in paths
+        ]
 
     def _prepare_context(self, kind, values, focus, snapshot, checkpoint, report):
         if kind == "compose" and values.get("web_search") and "web_evidence" not in snapshot:

@@ -20,14 +20,21 @@ const require = createRequire(import.meta.url);
 const help = `用法：node scripts/smoke_live_e2e.mjs --url <部署入口> [选项]
   --url <url>                     CIC_LIVE_URL，必填（dry-run 除外）
   --wiki-zip <path>                CIC_SMOKE_WIKI_ZIP，默认 ${defaultWiki}
+  --reuse-wiki                     使用已启用且解析就绪的 Wiki，无需管理员密码
+  --existing-source <name|id>      指定复用 Wiki 的名称、ID 或唯一名称前缀
   --model-mode existing|configure  默认 existing，configure 从 CIC_TEST_* 读取模型配置
   --cleanup true|false             默认 true
   --headless true|false            默认 true
   --out-dir <dir>                  默认系统临时目录
   --basic-auth <user:pass>          CIC_BASIC_AUTH，建议使用环境变量
+  --admin-password <pass>          CIC_ADMIN_PASSWORD，托管上传与配置验收所需
+  --admin-user <user>              CIC_ADMIN_USERNAME，默认 Admin
+  --managed-mode auto|open|managed 默认 auto；open 走旧版开放入口
+  --skip-studio                    仅运行知识检索、研究和白板流程
   --refresh-timeout <秒>           默认 300
-  --task-timeout <秒>              检索、快速研究、白板任务各自的上限，默认 600
+  --task-timeout <秒>              检索、快速研究、白板和 Studio 各轮任务上限，默认 600
   --search-query <问题>            默认从 Wiki 领域或通用储能问题构造
+  --word-limit <字数>              撰写字数上限，默认 1500
   --dry-run                       仅在空白浏览器页面检查本地 ZIP 和文件表单，不连接部署入口
   --help`;
 
@@ -52,10 +59,12 @@ function httpUrl(value, name) {
 
 export function parseOptions(args, env = process.env) {
   const keys = ['url', 'wiki-zip', 'model-mode', 'cleanup', 'headless', 'out-dir', 'basic-auth',
-    'refresh-timeout', 'task-timeout', 'search-query'];
+    'refresh-timeout', 'task-timeout', 'search-query', 'admin-password', 'admin-user', 'managed-mode',
+    'existing-source', 'word-limit'];
   const { values } = parseArgs({ args, options: {
     ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])),
-    'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    'dry-run': { type: 'boolean' }, 'skip-studio': { type: 'boolean' }, 'reuse-wiki': { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) return { help: true };
   const urlText = values.url ?? env.CIC_LIVE_URL;
@@ -65,6 +74,12 @@ export function parseOptions(args, env = process.env) {
   if (url) url.hash = '';
   const mode = values['model-mode'] ?? 'existing';
   assert(['existing', 'configure'].includes(mode), '--model-mode 必须为 existing 或 configure');
+  const existingSource = values['existing-source']?.trim();
+  assert(existingSource || values['existing-source'] === undefined, '--existing-source 不能为空');
+  const reuseWiki = !!(values['reuse-wiki'] || existingSource);
+  assert(!reuseWiki || (mode === 'existing' && !dryRun), '复用 Wiki 需要线上 existing 模式');
+  const managedMode = values['managed-mode'] ?? 'auto';
+  assert(['auto', 'open', 'managed'].includes(managedMode), '--managed-mode 必须为 auto、open 或 managed');
   const auth = values['basic-auth'] ?? env.CIC_BASIC_AUTH;
   const colon = auth?.indexOf(':') ?? -1;
   assert(auth === undefined || (colon > 0 && colon < auth.length - 1), 'Basic Auth 格式为 user:pass');
@@ -89,9 +104,13 @@ export function parseOptions(args, env = process.env) {
     url, dryRun, mode, provider, headless: bool(values.headless ?? 'true', '--headless'),
     cleanup: bool(values.cleanup ?? 'true', '--cleanup'), outDir: values['out-dir'],
     credentials: auth && { username: auth.slice(0, colon), password: auth.slice(colon + 1) },
+    adminPassword: values['admin-password'] ?? env.CIC_ADMIN_PASSWORD,
+    adminUser: values['admin-user'] ?? env.CIC_ADMIN_USERNAME ?? 'Admin',
+    managedMode, reuseWiki, existingSource, skipStudio: values['skip-studio'] ?? false,
     wikiZip: resolve(values['wiki-zip'] ?? env.CIC_SMOKE_WIKI_ZIP ?? defaultWiki),
     refreshTimeout: 1000 * integer(values['refresh-timeout'] ?? '300', '--refresh-timeout', 1, 7200),
     taskTimeout: 1000 * integer(values['task-timeout'] ?? '600', '--task-timeout', 1, 7200),
+    wordLimit: integer(values['word-limit'] ?? '1500', '--word-limit', 1, 100000),
     query: values['search-query']?.trim(),
   };
 }
@@ -136,20 +155,21 @@ async function inspectZip(filename) {
   }
 }
 
-function redactor(options) {
+function redactor(options, additional = []) {
   const { key } = options.provider ?? {};
   const { username, password } = options.credentials ?? {};
   const basic = password && Buffer.from(`${username}:${password}`).toString('base64');
-  const secrets = [...new Set([key, password, basic, ...[key, password].filter(Boolean).map(encodeURIComponent)].filter(Boolean))]
-    .sort((a, b) => b.length - a.length);
   const redact = value => {
     if (Array.isArray(value)) return value.map(redact);
     if (value && typeof value === 'object') {
       return Object.fromEntries(Object.entries(value).map(([name, item]) => [name,
-        /api[_-]?key|authorization|password|proxy.*secret/i.test(name) ? '[已隐藏]' : redact(item)]));
+        /api[_-]?key|authorization|password|proxy.*secret|admin[_-]?token/i.test(name) ? '[已隐藏]' : redact(item)]));
     }
     if (typeof value !== 'string') return value;
-    for (const secret of secrets) value = value.replaceAll(secret, '[已隐藏]');
+    const secrets = [key, password, options.adminPassword, basic, ...additional].filter(Boolean);
+    for (const secret of [...new Set(secrets.flatMap(item => [item, encodeURIComponent(item)]))].sort((a, b) => b.length - a.length)) {
+      value = value.replaceAll(secret, '[已隐藏]');
+    }
     return value.replace(/\b(Bearer|Basic)\s+[\w.\-+/=]+/gi, '$1 [已隐藏]')
       .replace(/\bsk-[\w-]{12,}/g, '[已隐藏]')
       .replace(/([?&](?:api[_-]?key|password|secret|token|access_token)=)[^&#\s]+/gi, '$1[已隐藏]')
@@ -159,8 +179,22 @@ function redactor(options) {
 }
 
 const nonempty = value => typeof value === 'string' && !!value.trim();
+const textareaText = value => value.replace(/\r\n?/g, '\n');
 const part = encodeURIComponent;
 const exact = { exact: true };
+
+export async function fillCompose(page, { sourceName, direction, providerId, wordLimit = 1500 }) {
+  const label = name => page.getByLabel(name, exact);
+  await page.getByRole('button', { name: '内容撰写', ...exact }).click();
+  await page.getByRole('combobox', { name: /^用途\s*\/\s*体裁/ }).selectOption('executive_brief');
+  await label('目标读者').fill('内部技术团队');
+  await page.getByRole('textbox', { name: /^内容方向与核心观点/ }).fill(direction);
+  await page.getByRole('textbox', { name: /^补充要求（可选）/ }).fill('请添加可核验的 Wiki 角标及逐字引文。');
+  await label('字数上限').fill(String(wordLimit));
+  assert(await label('去 AI 味').isChecked(), '去 AI 味默认应开启');
+  await label(sourceName).check();
+  await page.locator('.studio-form .task-model-picker select').selectOption(providerId);
+}
 
 function jobId(value) {
   assert(nonempty(value?.job_id) && /^[\w-]+$/.test(value.job_id), '任务响应缺少有效 job_id');
@@ -214,12 +248,13 @@ function markdownReport(report) {
     ...report.diagnostics.map(item => item.file ? `- [${item.file}](${item.file})` : `- ${cell(item.error)}`), ''].join('\n');
 }
 
-async function run(options) {
+export async function run(options, { afterStudio } = {}) {
   const started = new Date();
   const runId = `${started.toISOString().replace(/[-:.]/g, '')}-${randomUUID().slice(0, 8)}`;
   const out = options.outDir ? resolve(options.outDir) : await mkdtemp(join(tmpdir(), 'cic-live-smoke-'));
   await mkdir(out, { recursive: true });
-  const redact = redactor(options);
+  const adminSecrets = [];
+  const redact = redactor(options, adminSecrets);
   const report = {
     run_id: runId, url: options.url && `${options.url.origin}${options.url.pathname}`,
     started_at: started.toISOString(), model_mode: options.mode, dry_run: options.dryRun,
@@ -229,7 +264,14 @@ async function run(options) {
   const ids = {};
   const attempted = {};
   let browser, context, page, apiBase, previousProvider, outputJob, apiOrigin;
-  let refreshJob, researchJob, testedProvider;
+  let refreshJob, searchJob, researchJob, testedProvider;
+  let wikiName = names.source;
+  let systemPolicy, knowledgePolicy, adminToken, useAdmin;
+  const studioJobs = new Set();
+  const settingsPath = path => '/api' + (adminToken ? '/admin' : '') + path;
+  const sourcePath = () => settingsPath('/knowledge-sources');
+  const studioPath = id => '/api/studio/jobs/' + part(id);
+  const searchPath = id => '/api/knowledge/search/jobs/' + part(id);
   const noteIssue = (kind, detail) => {
     const value = redact(String(detail)).slice(0, 2000);
     if (report.issues.length < 100 && !report.issues.some(item => item.kind === kind && item.detail === value)) {
@@ -257,7 +299,7 @@ async function run(options) {
       if (page && !page.isClosed()) {
         const screenshot = `${String(report.steps.length).padStart(2, '0')}-${slug}${item.status === 'failed' ? '-failed' : ''}.png`;
         const mask = [page.locator('input[type="password"]')];
-        for (const value of [options.provider?.key, options.credentials?.password].filter(Boolean)) {
+        for (const value of [options.provider?.key, options.credentials?.password, options.adminPassword, ...adminSecrets].filter(Boolean)) {
           mask.push(page.getByText(value));
         }
         try {
@@ -271,17 +313,22 @@ async function run(options) {
     }
   }
 
-  async function api(path, { method = 'GET', data, timeout = actionTimeout, allow404 = false } = {}) {
+  async function api(path, { method = 'GET', data, timeout = actionTimeout, allow404 = false, allow409 = false } = {}) {
     assert(apiBase && path.startsWith('/api/'), '业务 API 前缀未就绪');
     const response = await context.request.fetch(apiBase + path, {
-      method, data, timeout, maxRedirects: 0, headers: { 'Accept-Language': 'zh-CN' },
+      method, data, timeout, maxRedirects: 0, headers: {
+        'Accept-Language': 'zh-CN',
+        ...(adminToken && path.startsWith('/api/admin/') ? { 'X-Admin-Token': adminToken } : {}),
+      },
     });
     try {
       if (response.status() >= 500) noteIssue('api.5xx', `${method} ${path.split('?')[0]} HTTP ${response.status()}`);
-      if (response.status() === 204 || (allow404 && response.status() === 404)) return null;
+      if (response.status() === 204 || (allow404 === true && response.status() === 404)
+          || (allow409 && response.status() === 409)) return null;
       if (!response.ok()) {
         const payload = await response.json().catch(() => null);
         const reason = payload?.detail ?? payload?.error ?? '';
+        if (response.status() === 404 && typeof allow404 === 'function' && allow404(reason)) return null;
         throw new Error(`${method} ${path.split('?')[0]} HTTP ${response.status()} ${typeof reason === 'string' ? reason : JSON.stringify(reason)}`);
       }
       return await response.json().catch(() => { throw new Error(`${method} ${path.split('?')[0]} 未返回 JSON`); });
@@ -303,6 +350,17 @@ async function run(options) {
 
   const poll = (job, path, timeout, label) =>
     waitJob(job, remaining => api(path, { timeout: Math.min(actionTimeout, remaining) }), timeout, label);
+
+  async function availableModels() {
+    const models = await api('/api/providers/available');
+    assert(Array.isArray(models) && models.length > 0, '前台没有可选模型');
+    for (const model of models) {
+      assert(nonempty(model.id) && nonempty(model.display_name) &&
+        Object.keys(model).every(key => !/api.?key|url|password|secret|token|proxy|authorization/i.test(key)),
+      '前台模型列表缺少模型标识或暴露了技术配置');
+    }
+    return models;
+  }
 
   async function findOwned(kind, endpoint) {
     if (!attempted[kind]) return null;
@@ -329,11 +387,43 @@ async function run(options) {
     report.diagnostics.push({ file, job_id: id });
   }
 
+  async function studioStart(path, name) {
+    const job = await (await uiResponse(path, () => button(name).click())).json();
+    studioJobs.add(jobId(job));
+    return job;
+  }
+
+  async function studioResult(initial, label) {
+    return completed(await poll(initial, studioPath(jobId(initial)), options.taskTimeout, label), label);
+  }
+
+  async function verifyDraft(draft) {
+    assert(nonempty(draft?.title) && nonempty(draft?.content), '成稿缺少标题或正文');
+    const result = page.getByRole('region', { name: '任务结果', ...exact });
+    await result.getByRole('heading', { name: draft.title, ...exact }).waitFor({ timeout: options.taskTimeout });
+    assert(nonempty(await result.locator('.markdown-content').innerText()), '前台未显示成稿正文');
+    const marker = draft.content.match(/\[(\d+)\]/);
+    if (!marker) return;
+    const citation = draft.citations?.find(item => item.index === Number(marker[1]));
+    assert(citation?.source_id === ids.source && nonempty(citation.path) && nonempty(citation.quote), '成稿角标缺少本次 Wiki 引用');
+    await result.getByRole('button', { name: marker[0], ...exact }).first().click();
+    const panel = page.getByRole('complementary', { name: 'Wiki 原文对照', ...exact });
+    await panel.waitFor();
+    assert((await panel.locator('small').innerText()).includes(citation.path), '引用面板缺少 Wiki 路径');
+    assert.equal(await panel.locator('blockquote').textContent(), citation.quote, '引用面板缺少逐字摘录');
+    const original = await api('/api/knowledge/original', { method: 'POST',
+      data: { chunk_id: citation.chunk_id, source_id: ids.source, path: citation.path } });
+    assert(original.text.includes(citation.quote), '引用摘录与 Wiki 原文不符');
+    await button('关闭原文').click();
+  }
+
   try {
     let zip;
-    await step('本地 Wiki ZIP 预检', 'zip', async item => {
-      zip = await inspectZip(options.wikiZip);
-      item.details = zip;
+    await step(options.reuseWiki ? '启动巡检浏览器' : '本地 Wiki ZIP 预检', options.reuseWiki ? 'browser' : 'zip', async item => {
+      if (!options.reuseWiki) {
+        zip = await inspectZip(options.wikiZip);
+        item.details = zip;
+      }
       const { chromium } = require(process.env.CIC_PLAYWRIGHT_MODULE || '../apps/web/node_modules/playwright');
       browser = await chromium.launch({
         headless: options.headless, args: ['--no-sandbox'],
@@ -383,23 +473,58 @@ async function run(options) {
         assert(result.status === 'ok', `健康检查返回状态 ${result.status}`);
         await visibleText('内容智能工作台');
         await page.getByRole('heading', { name: '项目', ...exact }).waitFor();
-        const policy = await api('/api/knowledge/policy', { allow404: true });
+        [systemPolicy, knowledgePolicy] = await Promise.all([
+          api('/api/system/policy', { allow404: true }), api('/api/knowledge/policy', { allow404: true }),
+        ]);
+        const managed = systemPolicy?.admin_managed_settings || knowledgePolicy?.admin_managed_knowledge;
+        useAdmin = !options.reuseWiki && options.managedMode !== 'open' &&
+          (managed || options.managedMode === 'managed' || !!options.adminPassword);
         item.details = { health_status: result.status, api_prefix: new URL(apiBase).pathname,
-          admin_managed_knowledge: policy?.admin_managed_knowledge ?? null };
-        assert(!policy?.admin_managed_knowledge, '当前部署由管理员托管知识库。请使用允许在设置页上传 Wiki 的验收实例');
+          admin_managed_knowledge: knowledgePolicy?.admin_managed_knowledge ?? null,
+          admin_managed_settings: systemPolicy?.admin_managed_settings ?? null,
+          auto_failover: systemPolicy?.auto_failover ?? null };
+        assert(!useAdmin || options.adminPassword,
+          '托管验收需要 CIC_ADMIN_PASSWORD 或 --admin-password，也可使用 --reuse-wiki 巡检前台');
+        if (systemPolicy?.admin_managed_settings && (useAdmin || options.reuseWiki)) {
+          await page.locator('.sidebar').getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
+        }
       });
-      await step('后台入口', 'admin', async () => {
+      if (!options.reuseWiki) await step('后台入口', 'admin', async () => {
         const target = new URL(page.url());
         target.hash = '/admin';
         await page.goto(target.href);
         await page.getByRole('heading', { name: '使用统计后台', ...exact }).waitFor();
+        if (useAdmin) {
+          await field('用户名').fill(options.adminUser);
+          await field('密码').fill(options.adminPassword);
+          const login = await (await uiResponse('/api/analytics/admin/login', () => button('登录').click())).json();
+          assert(nonempty(login.token), '管理员登录未返回访问令牌');
+          adminToken = login.token;
+          adminSecrets.push(adminToken);
+          await tab('模型与系统托管').click();
+          const managed = field('开启全托管模式（前台隐藏技术设置）');
+          await managed.waitFor();
+          const policy = await api('/api/admin/settings/system-policy');
+          assert.equal(await managed.isChecked(), policy.admin_managed_settings);
+          assert.equal(await field('开启不可用模型自动热切换').isChecked(), policy.auto_failover);
+        }
       });
-      await step('默认模型短文本实测', 'model', async item => {
-        await page.evaluate(() => { window.location.hash = ''; });
-        await visibleText('内容智能工作台');
-        const active = await api('/api/providers/active');
+      if (options.reuseWiki) {
+        await step('选择可用内部模型', 'model', async item => {
+          const models = (await availableModels()).filter(model => !model.is_external && model.health_status === 'healthy');
+          const selected = models.find(model => model.is_default) ?? models[0];
+          assert(selected, '当前没有健康的内部模型可用于 Wiki 巡检');
+          testedProvider = selected.id;
+          item.details = { provider_id: selected.id, model: selected.model_name, is_default: selected.is_default };
+        });
+      } else await step('默认模型短文本实测', 'model', async item => {
+        if (!adminToken) {
+          await page.evaluate(() => { window.location.hash = ''; });
+          await visibleText('内容智能工作台');
+          await button('设置').click();
+        }
+        const active = await api(settingsPath('/providers/active'));
         previousProvider = active.provider_id ?? null;
-        await button('设置').click();
         await tab('大模型与代理').click();
         testedProvider = previousProvider;
         const providerSelect = page.locator('.provider-selection select');
@@ -426,7 +551,7 @@ async function run(options) {
           await openShortTest();
           await field('短文本测试模型').fill('');
           await field('模型数据边界').selectOption(config.internal ? 'internal' : 'external');
-          const response = await uiResponse('/api/providers', () => {
+          const response = await uiResponse(settingsPath('/providers'), () => {
             attempted.provider = true;
             return button('保存并设为默认').click();
           });
@@ -436,12 +561,12 @@ async function run(options) {
           await visibleText('已保存并设为默认调用模型');
         }
         assert(testedProvider, '当前没有可用默认模型');
-        const current = await api('/api/providers/active');
+        const current = await api(settingsPath('/providers/active'));
         assert(current.provider_id === testedProvider && current.model_name, '默认模型未激活或在运行中被切换');
         await providerSelect.selectOption(testedProvider);
         await openShortTest();
-        const testJob = await (await uiResponse(`/api/providers/${part(testedProvider)}/test/start`, () => button('短文本实测').click())).json();
-        const job = await poll(testJob, `/api/providers/test/jobs/${jobId(testJob)}`, 90_000, '短文本实测');
+        const testJob = await (await uiResponse(settingsPath(`/providers/${part(testedProvider)}/test/start`), () => button('短文本实测').click())).json();
+        const job = await poll(testJob, settingsPath(`/providers/test/jobs/${jobId(testJob)}`), 90_000, '短文本实测');
         const result = completed(job, '短文本实测');
         item.details = { provider_id: testedProvider, tested_model: result?.tested_model ?? null, latency_ms: result?.latency_ms ?? null, usage: result?.usage ?? null };
         assert(result?.capability_test === true && nonempty(result.tested_model) && Number.isFinite(result.latency_ms),
@@ -449,7 +574,58 @@ async function run(options) {
         await visibleText('通过：模型返回了文本');
       });
       let query = options.query;
-      await step('上传 Wiki 并刷新索引', 'wiki', async item => {
+      if (options.reuseWiki) {
+        await step('复用就绪 Wiki', 'wiki', async item => {
+          const ready = (await api('/api/knowledge-sources')).filter(source => source.enabled && source.parse_status === 'ready');
+          const selector = options.existingSource?.toLowerCase();
+          const matches = selector ? ready.filter(source => [source.id, source.name].some(value => value.toLowerCase() === selector)) : ready;
+          const candidates = matches.length || !selector ? matches : ready.filter(source => source.name.toLowerCase().startsWith(selector));
+          assert(candidates.length === 1, candidates.length
+            ? '多个就绪 Wiki 匹配，请用 --existing-source 指定唯一 ID'
+            : '找不到匹配的已启用且解析就绪的 Wiki');
+          const [source] = candidates;
+          ids.source = source.id;
+          wikiName = source.name;
+          if (!query) query = nonempty(source.ai_summary)
+            ? `围绕此领域概述「${source.ai_summary.trim().slice(0, 160)}」，说明一项关键技术及其适用条件，并引用原始词条。`
+            : fallbackQuery;
+          item.details = { id: source.id, name: wikiName, article_count: source.article_count };
+        });
+      } else await step('上传 Wiki 并刷新索引', 'wiki', async item => {
+        if (adminToken) {
+          await tab('知识库管理').click();
+          const managed = field('开启管理员托管知识库模式');
+          await managed.waitFor();
+          // The checkbox is disabled until the public policy response has been applied.
+          await page.waitForFunction(() => !document.querySelector('.admin-knowledge .admin-checkbox input')?.disabled);
+          assert.equal(await managed.isChecked(), !!knowledgePolicy?.admin_managed_knowledge);
+          await field('选择 Wiki ZIP').setInputFiles(options.wikiZip);
+          await field('知识库名称').fill(names.source);
+          await uiResponse(sourcePath() + '/upload-zip', () => {
+            attempted.source = attempted.refresh = true;
+            return button('上传知识库').click();
+          }, { query: params => params.get('name') === names.source && params.get('auto_parse') === 'true', timeout: 120_000 });
+          const source = await findOwned('source', sourcePath());
+          assert(source?.id, '管理员知识库列表缺少本次上传');
+          ids.source = source.id;
+          refreshJob = source.refresh_job;
+          assert(refreshJob, '上传未触发管理员解析任务');
+          refreshJob = await poll(refreshJob, `${sourcePath()}/jobs/${jobId(refreshJob)}`, options.refreshTimeout, 'Wiki 解析');
+          completed(refreshJob, 'Wiki 解析');
+          const parsed = await findOwned('source', sourcePath());
+          assert(parsed?.article_count > 0 && parsed.parse_status === 'ready' && nonempty(parsed.ai_summary),
+            `Wiki 解析未就绪 · ${parsed?.parse_error || parsed?.parse_status || '缺少词条或摘要'}`);
+          const row = page.locator('.admin-wiki-card').filter({ has: page.getByRole('heading', { name: names.source, ...exact }) });
+          await row.locator('.wiki-badge.ready').waitFor();
+          item.details = { id: parsed.id, article_count: parsed.article_count, parse_status: parsed.parse_status, summary_verified: true };
+          query ||= `围绕此领域概述「${parsed.ai_summary.trim().slice(0, 160)}」，说明一项关键技术及其适用条件，并引用原始词条。`;
+          await button('返回工作台').click();
+          await visibleText('内容智能工作台');
+          if (systemPolicy?.admin_managed_settings) {
+            await page.locator('.sidebar').getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
+          }
+          return;
+        }
         await tab('知识源').click();
         await field('知识源名称').fill(names.source);
         await uiResponse('/api/knowledge-sources/upload-zip', () => {
@@ -482,17 +658,28 @@ async function run(options) {
         await row.locator('.settings-progress.completed').waitFor();
       });
       await step('知识检索与证据溯源', 'retrieval', async item => {
-        const result = await api('/api/knowledge/search', { method: 'POST', timeout: options.taskTimeout,
-          data: { source_id: ids.source, query, top_k: 5 } });
+        const data = { source_id: ids.source, query, top_k: 5 };
+        const provider = options.reuseWiki ? '?provider_id=' + part(testedProvider) : '';
+        searchJob = await api('/api/knowledge/search/start' + provider, {
+          method: 'POST', data, allow404: detail => detail !== 'Knowledge source not found',
+        });
+        let result;
+        if (searchJob) {
+          const id = jobId(searchJob);
+          searchJob = await poll(searchJob, searchPath(id), options.taskTimeout, '知识检索');
+          result = completed(searchJob, '知识检索');
+        } else {
+          result = await api('/api/knowledge/search', { method: 'POST', timeout: options.taskTimeout, data });
+        }
         assert(nonempty(result.answer), '知识检索未返回答案');
         const hit = result.hits?.find(hit => nonempty(hit.chunk_id) && nonempty(hit.source_path) && nonempty(hit.excerpt));
         assert(hit, '知识检索未返回可溯源的证据卡片');
         const original = await api('/api/knowledge/original', { method: 'POST',
           data: { chunk_id: hit.chunk_id, source_id: ids.source, path: hit.source_path } });
         assert(original.source_id === ids.source && nonempty(original.text) && original.path === hit.source_path,
-          '证据未能回读本次上传的 Wiki 原文');
+          '证据未能回读本次选定的 Wiki 原文');
         item.details = { answer_characters: result.answer.length, hits: result.hits.length,
-          verified_chunk_id: hit.chunk_id, model: result.model_name };
+          verified_chunk_id: hit.chunk_id, model: result.model_name, job_id: searchJob?.job_id ?? null };
       });
       let input;
       await step('项目创建与快速研究', 'research', async item => {
@@ -509,10 +696,11 @@ async function run(options) {
         })).json();
         assert(saved.id && saved.name === names.project && saved.brief === brief, '项目名称或简报未正确保存');
         ids.project = saved.id;
-        if (bindsWiki) assert(saved.default_source_id === ids.source && saved.source_ids?.length === 1
-          && saved.source_ids[0] === ids.source, '项目未单独绑定本次上传的 Wiki');
+        if (!options.skipStudio || bindsWiki) assert(saved.default_source_id === ids.source && saved.source_ids?.length === 1
+          && saved.source_ids[0] === ids.source, '项目未单独绑定本次选定的 Wiki');
         await field('内部知识源').selectOption(ids.source);
         await field('研究发现数量').fill('3');
+        if (options.reuseWiki) await page.locator('.research-form .task-model-picker select').selectOption(testedProvider);
         attempted.research = true;
         researchJob = await (await uiResponse(`/api/projects/${part(ids.project)}/research/quick/start`,
           () => button('开始快速研究').click())).json();
@@ -530,6 +718,7 @@ async function run(options) {
         await page.locator('.ai-copilot label').filter({ hasText: '新节点类型' }).locator('select').selectOption('insight');
         await page.getByLabel(/检索网络资料/).setChecked(false);
         await field('处理要求').fill(taskInstruction);
+        if (options.reuseWiki) await page.locator('.ai-copilot .task-model-picker select').selectOption(testedProvider);
         outputJob = await (await uiResponse(`/api/projects/${part(ids.project)}/magic/start`, () => {
           attempted.magic = true;
           return button('AI 加工并生成下游节点').click();
@@ -564,16 +753,106 @@ async function run(options) {
         assert((await body.inputValue()) === persisted.body,
           '节点检查器未显示本次生成的正文');
         await inspector.getByRole('heading', { name: '证据', ...exact }).waitFor();
+        const evidence = inspector.locator('.wiki-evidence').first();
+        await evidence.locator('summary').click();
+        const original = await (await uiResponse('/api/knowledge/original', () => evidence.getByRole('button',
+          { name: '查看完整 Wiki 原始词条', ...exact }).click())).json();
+        assert(original.source_id === ids.source && nonempty(original.path) && nonempty(original.text),
+          '节点检查器未读取本次 Wiki 的完整原文');
+        await evidence.locator('.wiki-original').waitFor();
         item.details = { ...item.details, node_id: node.id, evidence: persisted.metadata.evidence.length,
           brief_check: persisted.metadata.brief_check.status };
       });
+      if (!options.skipStudio) {
+        let draft, selectedProvider;
+        await step('内容撰写、Wiki 引用与保存白板', 'compose', async item => {
+          const models = await availableModels();
+          const protect = options.reuseWiki || (await api(settingsPath('/settings/security'))).protect_internal_data;
+          const eligible = models.filter(model => !protect || !model.is_external);
+          selectedProvider = eligible.find(model => model.id === testedProvider) ?? eligible[0];
+          assert(selectedProvider, '内部数据保护已开启，请配置可供用户选择的内部模型');
+          await fillCompose(page, { sourceName: wikiName, direction: query, providerId: selectedProvider.id,
+            wordLimit: options.wordLimit });
+          const compose = await studioStart('/api/studio/compose/start', '开始撰写');
+          draft = await studioResult(compose, '内容撰写');
+          await verifyDraft(draft);
+          const saved = await (await uiResponse(`/api/studio/compose/${jobId(compose)}/save-to-project`,
+            () => button('保存到当前项目白板').click())).json();
+          await canvasNode(saved.id).waitFor();
+          const canvas = await api(`/api/projects/${part(ids.project)}/canvas`);
+          const node = canvas.nodes.find(node => node.id === saved.id);
+          assert(node?.body === draft.content && node.metadata?.studio_job_id === compose.job_id &&
+            node.metadata?.evidence?.some(reference => reference.source_id === ids.source),
+          '白板未保存成稿或缺少本次 Wiki 证据');
+          item.details = { job_id: compose.job_id, node_id: node.id, citations: draft.citations.length };
+        });
+        await step('转内容审核、提取文件与分级意见', 'review', async item => {
+          await button('内容撰写').click();
+          await button('转内容审核').click();
+          const manuscript = page.getByRole('textbox', { name: /^待审核文稿/ });
+          assert.equal(await manuscript.inputValue(), textareaText(draft.content), '审核页未带入撰写成稿');
+          assert(await field(wikiName).isChecked(), '审核页未带入选定 Wiki');
+          const sample = '# 文件提取验收\n\n核对导入的 Markdown 正文。';
+          const upload = { name: 'smoke-review.md', mimeType: 'text/markdown', buffer: Buffer.from(sample) };
+          await uiResponse('/api/studio/review/extract-file',
+            () => page.locator('.studio-form input[type="file"]').setInputFiles(upload),
+            { query: params => params.get('filename') === upload.name });
+          // The response body can leave Chromium's inspector cache during a file upload.
+          await page.waitForFunction(content => document.querySelector('.studio-form textarea')?.value === content, sample);
+          await manuscript.fill(draft.content);
+          await field('事实与数据').check();
+          await field('主张与适用边界').check();
+          await field('审核要求（可选）').fill('核对技术适用条件，并给出可据此修改的意见。');
+          await page.locator('.studio-form .task-model-picker select').selectOption(selectedProvider.id);
+          const review = await studioStart('/api/studio/review/start', '开始审核');
+          const result = await studioResult(review, '内容审核');
+          const verdict = { passed: '通过', needs_revision: '建议修订', high_risk: '高风险' }[result?.verdict];
+          assert(verdict && Array.isArray(result.findings), '审核结果缺少结论或意见列表');
+          await page.getByRole('region', { name: '任务结果', ...exact }).getByRole('heading', { name: verdict, ...exact }).waitFor();
+          const findings = page.locator('.studio-findings');
+          await findings.waitFor();
+          assert.equal(await findings.locator('article').count(), result.findings.length);
+          for (const [index, finding] of result.findings.entries()) {
+            const severity = { high: '高风险', medium: '中风险', low: '低风险' }[finding.severity];
+            assert(severity && (await findings.locator('article h4').nth(index).innerText()).startsWith(severity), '审核意见分级未显示');
+          }
+          item.details = { job_id: review.job_id, verdict: result.verdict, findings: result.findings.length, extracted_file: upload.name };
+          ids.reviewJob = review.job_id;
+        });
+        await step('按审核意见修订并导出 Markdown', 'revise', async item => {
+          const revise = await studioStart(studioPath(ids.reviewJob) + '/revise', '按意见修订全文');
+          await verifyDraft(await studioResult(revise, '修订全文'));
+          const [download] = await Promise.all([
+            page.waitForEvent('download'), button('导出 Markdown').click(),
+          ]);
+          assert.match(download.suggestedFilename(), /\.md$/i);
+          assert.equal(await download.failure(), null);
+          item.details = { job_id: revise.job_id, markdown_downloaded: true };
+        });
+        if (afterStudio) await step('DOCX 审核与手动换模型续跑', 'resume', () =>
+          afterStudio({ page, api, studioStart, studioResult, verifyDraft, uiResponse, sourceName: wikiName }));
+      }
     }
-  } catch {
-    if (attempted.magic) {
-      try { await exportMagicLog(); }
-      catch (error) { report.diagnostics.push({ error: redact(`导出白板任务日志失败 · ${error.message}`) }); }
-    }
+  } catch (error) {
+    if (!report.steps.some(item => item.status === 'failed')) noteIssue('workflow', error.message);
   } finally {
+    if (report.issues.length || report.steps.some(item => item.status === 'failed' || item.screenshot_error)) {
+      if (attempted.magic) {
+        try { await exportMagicLog(); }
+        catch (error) { report.diagnostics.push({ error: redact(`导出白板任务日志失败 · ${error.message}`) }); }
+      }
+      for (const id of studioJobs) {
+        try {
+          const payload = await api(studioPath(id) + '/logs/export');
+          assert(payload.job_id === id && Array.isArray(payload.events), 'Studio 任务日志格式错误');
+          const file = `${id}-log.json`;
+          await writeFile(join(out, file), JSON.stringify(redact(payload), null, 2) + '\n');
+          report.diagnostics.push({ file, job_id: id });
+        } catch (error) {
+          report.diagnostics.push({ error: redact(`导出 Studio 任务 ${id} 日志失败 · ${error.message}`) });
+        }
+      }
+    }
     if (!options.dryRun && apiBase) {
       try {
         await step('清理与模型恢复', 'cleanup', async item => {
@@ -589,6 +868,21 @@ async function run(options) {
               item.details.actions.push(`${label} · 失败`);
             }
           }
+          if (searchJob?.status === 'running') {
+            await action(searchJob.job_id, async () => {
+              const path = searchPath(jobId(searchJob));
+              const job = await api(path, { allow404: true });
+              if (job?.status === 'running') await api(path + '/cancel', { method: 'POST' });
+              return job?.status === 'running' ? '已请求取消' : (job?.status ?? '任务已清除');
+            });
+          }
+          for (const id of studioJobs) {
+            await action(id, async () => {
+              const job = await api(studioPath(id));
+              if (job.status === 'running') await api(studioPath(id) + '/cancel', { method: 'POST' });
+              return job.status === 'running' ? '已取消' : job.status;
+            });
+          }
           await action('项目', async () => {
             const project = await findOwned('project', '/api/projects');
             if (!project) return '无本次项目';
@@ -600,35 +894,46 @@ async function run(options) {
             }
             if (attempted.research && !researchJob) throw new Error('研究提交结果不明，待确认任务已结束后删除');
             if (researchJob?.status === 'running') {
-              await poll(researchJob, `/api/research/jobs/${jobId(researchJob)}`, 30_000, '清理前等待研究结束');
+              const path = `/api/research/jobs/${jobId(researchJob)}`;
+              const job = await api(path);
+              if (options.reuseWiki && job.status === 'running' && job.progress < 72) {
+                await api(path + '/pause', { method: 'POST', allow409: true });
+              }
+              await poll(await api(path), path, 30_000, '清理前等待研究结束');
             }
             await api(`/api/projects/${part(project.id)}`, { method: 'DELETE', allow404: true });
             assert(!await findOwned('project', '/api/projects'), '删除后仍能查询项目');
             return '已删除';
           });
+          if (options.reuseWiki) {
+            assert(!errors.length, errors.join('；'));
+            return;
+          }
           await action('知识源', async () => {
-            const source = await findOwned('source', '/api/knowledge-sources');
+            const source = await findOwned('source', sourcePath());
             if (!source) return '无本次知识源';
             if (attempted.refresh && !refreshJob) {
-              refreshJob = await api(`/api/knowledge-sources/${part(source.id)}/refresh/latest`, { allow404: true });
+              refreshJob = adminToken ? source.refresh_job
+                : await api(`/api/knowledge-sources/${part(source.id)}/refresh/latest`, { allow404: true });
             }
             if (refreshJob?.status === 'running') {
-              await poll(refreshJob, `/api/knowledge-sources/refresh/jobs/${jobId(refreshJob)}`, 30_000, '清理前等待刷新结束');
+              const jobs = adminToken ? sourcePath() + '/jobs/' : '/api/knowledge-sources/refresh/jobs/';
+              await poll(refreshJob, jobs + jobId(refreshJob), 30_000, '清理前等待刷新结束');
             }
-            await api(`/api/knowledge-sources/${part(source.id)}`, { method: 'DELETE', allow404: true });
-            assert(!await findOwned('source', '/api/knowledge-sources'), '删除后仍能查询知识源');
-            return '登记与索引已删除，服务器导入副本由部署侧处理';
+            await api(`${sourcePath()}/${part(source.id)}`, { method: 'DELETE', allow404: true });
+            assert(!await findOwned('source', sourcePath()), '删除后仍能查询知识源');
+            return adminToken ? '已通过管理员接口删除' : '登记与索引已删除，服务器导入副本由部署侧处理';
           });
           await action('模型', async () => {
-            const provider = await findOwned('provider', '/api/providers');
+            const provider = await findOwned('provider', settingsPath('/providers'));
             if (!provider) return '无本次临时配置';
-            const active = await api('/api/providers/active');
+            const active = await api(settingsPath('/providers/active'));
             if (active.provider_id === provider.id && previousProvider) {
-              await api(`/api/providers/${part(previousProvider)}/activate`, { method: 'POST' });
+              await api(settingsPath(`/providers/${part(previousProvider)}/activate`), { method: 'POST' });
             }
-            await api(`/api/providers/${part(provider.id)}`, { method: 'DELETE', allow404: true });
-            const after = await api('/api/providers/active');
-            assert(!await findOwned('provider', '/api/providers'), '临时模型配置仍存在');
+            await api(settingsPath(`/providers/${part(provider.id)}`), { method: 'DELETE', allow404: true });
+            const after = await api(settingsPath('/providers/active'));
+            assert(!await findOwned('provider', settingsPath('/providers')), '临时模型配置仍存在');
             const expected = active.provider_id === provider.id ? previousProvider : active.provider_id;
             assert(after.provider_id === expected, '临时配置已删除，默认模型在清理期间发生变化，请核对');
             return `已删除临时配置 · 当前默认模型 ID ${after.provider_id ?? '无'}`;
