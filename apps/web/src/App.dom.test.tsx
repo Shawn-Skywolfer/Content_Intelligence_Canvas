@@ -161,7 +161,7 @@ describe("历史研究与项目入口", () => {
     const save = vi.spyOn(api, "saveProvider").mockResolvedValue({ ...provider, max_tokens: 393216 });
     const view = render(<App />);
     fireEvent.click(view.getByRole("button", { name: "设置" }));
-    fireEvent.click(view.getByRole("tab", { name: "大模型与代理" }));
+    fireEvent.click(await view.findByRole("tab", { name: "大模型与代理" }));
     // 初始表单也有 3000，必须等待已有模型载入后再编辑，避免测试与异步初始化竞争。
     await waitFor(() => expect((view.getByLabelText("当前调用模型") as HTMLInputElement).value).toBe(provider.model_name));
     await waitFor(() => expect(view.getByDisplayValue("3000")).toBeTruthy());
@@ -216,7 +216,7 @@ describe("历史研究与项目入口", () => {
     vi.stubGlobal("confirm", () => true);
     const view = render(<App />);
     fireEvent.click(view.getByRole("button", { name: "设置" }));
-    fireEvent.click(view.getByRole("tab", { name: "大模型与代理" }));
+    fireEvent.click(await view.findByRole("tab", { name: "大模型与代理" }));
     fireEvent.click(view.getByText("短文本测试"));
     // 按钮在配置加载前已存在，但尚不可操作；等待已有模型完成初始化。
     await waitFor(() => expect((view.getByRole("button", { name: "短文本实测" }) as HTMLButtonElement).disabled).toBe(false));

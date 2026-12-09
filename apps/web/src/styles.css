@@ -833,3 +833,39 @@ html[lang="en"] .settings-tabs { flex-wrap: nowrap; }
 .canvas-wiki-binding form button { justify-self: start; }
 .canvas-page .page-header { flex-wrap: wrap; }
 .canvas-page .page-actions { min-width: 0; max-width: 100%; }
+.studio-layout {
+  display: grid;
+  grid-template-columns: minmax(290px, 1fr) minmax(0, 1.65fr);
+  gap: 22px;
+  align-items: start;
+}
+.studio-form, .studio-result { padding: clamp(16px, 2vw, 26px); min-width: 0; }
+.studio-form fieldset { display: grid; gap: 13px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.studio-form fieldset fieldset { gap: 6px; border-top: 1px solid #e6e7e9; padding-top: 8px; }
+.studio-form legend { font-weight: 650; padding: 0 8px 0 0; }
+.studio-form > fieldset > legend { margin-bottom: 17px; font-size: 18px; }
+.studio-form button.primary { justify-self: start; }
+.studio-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.studio-result h2 { margin-top: 0; }
+.studio-result h3 { overflow-wrap: anywhere; }
+.studio-empty { color: #60656f; margin: 28px 0; }
+.studio-progress { background: #f8f8fa; border: 1px solid #eaebee; padding: 14px; margin-bottom: 18px; border-radius: 6px; }
+.studio-progress progress { width: 100%; accent-color: #b90022; }
+.studio-progress > a { display: inline-block; margin-top: 10px; }
+.studio-citation { display: inline; color: #a00924; border: 0; background: #fff0f2; padding: 0 4px; margin: 0 2px; font-weight: 650; border-radius: 3px; cursor: pointer; }
+.studio-citation-panel { margin: 14px 0; background: #faf7f8; padding: 14px; border-left: 3px solid #b90022; overflow-wrap: anywhere; }
+.studio-citation-panel h3 { margin: 0; }
+.studio-result blockquote { white-space: pre-wrap; padding: 8px 12px; margin: 8px 0; background: #f6f5f6; border-left: 2px solid #a9aab0; }
+.studio-findings { display: grid; gap: 12px; margin-bottom: 14px; }
+.studio-finding { border: 1px solid #e6e7e9; border-left: 4px solid #758291; padding: 12px; border-radius: 4px; }
+.studio-finding.high { border-left-color: #b90022; }
+.studio-finding.medium { border-left-color: #a16b13; }
+.studio-finding h4 { margin: 0; }
+.studio-result-actions { margin-top: 16px; flex-wrap: wrap; }
+.task-model-picker { display: grid; gap: 5px; }
+.resume-model { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.resume-model select { min-width: min(195px, 100%); }
+.model-wait { color: #795008; margin: 8px 0; }
+.admin-system-policy { margin-bottom: 16px; }
+.admin-system-policy .check { margin: 9px 0; }
+@media (max-width: 900px) { .studio-layout { grid-template-columns: minmax(0, 1fr); } }

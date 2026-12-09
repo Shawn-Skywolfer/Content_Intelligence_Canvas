@@ -12,10 +12,12 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Response, Query, Header
 from fastapi.responses import StreamingResponse
-from app.services.ai.task_logs import safe_log
+from pydantic import BaseModel, ConfigDict
+from app.services.ai.task_logs import managed_task_log, safe_log
 from app.services.ai.context_budget import context_window
 
 from app.container import get_container
+from app.api.system import admin_only, managed_only, settings_are_managed
 from app.schemas.workspace import (
     CanvasNode,
     CanvasResponse,
@@ -39,11 +41,13 @@ from app.schemas.workspace import (
 )
 from app.services.content_formats import list_content_formats
 from app.services.ai.cancellation import CancellationToken, cancellation_scope
-from app.services.ai.gateway import provider_scope
+from app.services.ai.gateway import provider_scope, provider_task_scope
+from app.services.ai.provider_health import MODEL_WAIT_STAGES, friendly_model_error, provider_name
 
 
 router = APIRouter(prefix="/api", tags=["workspace"])
 _research_jobs: dict[str, dict[str, Any]] = {}
+_research_inputs: dict[str, tuple[QuickResearchRequest, CancellationToken]] = {}
 _research_lock = threading.Lock()
 _content_jobs: dict[str, dict[str, Any]] = {}
 _content_lock = threading.Lock()
@@ -51,36 +55,56 @@ _magic_tokens: dict[str, CancellationToken] = {}
 _magic_lock = threading.Lock()
 
 
-def _set_research_job(job_id: str, **values: Any) -> None:
+def _set_research_job(job_id: str, token: CancellationToken, **values: Any) -> None:
     with _research_lock:
-        if job_id in _research_jobs:
+        current = _research_inputs.get(job_id)
+        if current and current[1] is token and _research_jobs[job_id]["status"] == "running":
             _research_jobs[job_id].update(values)
 
 
-def _run_research_job(job_id: str, project_id: str, request: QuickResearchRequest) -> None:
+def _select_provider(provider_id: str | None) -> dict[str, Any] | None:
+    container = get_container()
+    if not provider_id:
+        return container.workspace.active_provider()
+    try:
+        return container.ai.select_provider(provider_id)
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _run_research_job(job_id: str, project_id: str, request: QuickResearchRequest, provider, token) -> None:
+    container = get_container()
     try:
         def progress(percent: int, phase: str, detail: str) -> None:
-            _set_research_job(job_id, progress=percent, phase=phase, detail=detail)
+            token.check()
+            _set_research_job(job_id, token, progress=percent, phase=phase, detail=detail, wait_seconds=0)
 
-        nodes, run_id, used_llm, message = get_container().workflow.quick_research(
-            project_id,
-            request.source_id,
-            request.query,
-            request.finding_count,
-            request.use_llm,
-            progress,
-        )
+        def telemetry(_detail, metrics, _level):
+            if metrics.get("stage") in MODEL_WAIT_STAGES:
+                _set_research_job(job_id, token, wait_seconds=int(metrics.get("elapsed_seconds") or 0))
+
+        def on_switch(replacement, notice):
+            _set_research_job(job_id, token, provider=_provider_summary(replacement), failover_notice=notice, wait_seconds=0)
+
+        token.on_telemetry = telemetry
+        with cancellation_scope(token), provider_task_scope(provider, on_switch):
+            nodes, run_id, used_llm, message = container.workflow.quick_research(
+                project_id, request.source_id, request.query, request.finding_count, request.use_llm, progress,
+            )
         _set_research_job(
-            job_id,
+            job_id, token,
             status="completed",
             progress=100,
             phase="研究完成",
             detail=message,
             result={"nodes": nodes, "run_id": run_id, "used_llm": used_llm, "message": message},
         )
+        with _research_lock:
+            _research_inputs.pop(job_id, None)
     except Exception as exc:
+        message = friendly_model_error(exc, fallback=str(exc) if isinstance(exc, (ValueError, PermissionError)) else "研究未完成，可换用其他模型继续。")
         _set_research_job(
-            job_id, status="failed", phase="研究失败", detail=str(exc), error=str(exc)
+            job_id, token, status="failed", phase="研究失败", detail=message, error=message
         )
 
 
@@ -289,13 +313,10 @@ def delete_node(project_id: str, node_id: str) -> Response:
 def quick_research(project_id: str, request: QuickResearchRequest) -> WorkflowResponse:
     _project(project_id)
     try:
-        nodes, run_id, used_llm, message = get_container().workflow.quick_research(
-            project_id,
-            request.source_id,
-            request.query,
-            request.finding_count,
-            request.use_llm,
-        )
+        with provider_scope(_select_provider(request.provider_id)):
+            nodes, run_id, used_llm, message = get_container().workflow.quick_research(
+                project_id, request.source_id, request.query, request.finding_count, request.use_llm,
+            )
     except (ValueError, PermissionError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return WorkflowResponse(nodes=nodes, run_id=run_id, used_llm=used_llm, message=message)
@@ -309,6 +330,8 @@ def start_quick_research(project_id: str, request: QuickResearchRequest) -> dict
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     request = request.model_copy(update={"source_id": source_id})
+    provider = _select_provider(request.provider_id)
+    token = CancellationToken()
     job_id = f"job_{uuid.uuid4().hex}"
     with _research_lock:
         _research_jobs[job_id] = {
@@ -318,14 +341,56 @@ def start_quick_research(project_id: str, request: QuickResearchRequest) -> dict
             "progress": 2,
             "phase": "准备研究",
             "detail": "正在启动本地研究任务",
+            "provider": _provider_summary(provider),
         }
+        _research_inputs[job_id] = (request, token)
+        started = dict(_research_jobs[job_id])
     threading.Thread(
         target=_run_research_job,
-        args=(job_id, project_id, request),
+        args=(job_id, project_id, request, provider, token),
         name=f"research-{job_id[-8:]}",
         daemon=True,
     ).start()
-    return dict(_research_jobs[job_id])
+    return started
+
+
+class ResumeResearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider_id: str | None = None
+
+
+@router.post("/research/jobs/{job_id}/resume")
+def resume_research_job(job_id: str, choice: ResumeResearchRequest | None = None) -> dict[str, Any]:
+    provider = _select_provider(choice.provider_id if choice else None)
+    with _research_lock:
+        job = _research_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "研究任务不存在")
+        if job["status"] not in {"failed", "paused"}:
+            raise HTTPException(409, "只有失败或暂停的研究任务可以继续")
+        request, old_token = _research_inputs[job_id]
+        token = CancellationToken()
+        token.context_snapshot = dict(old_token.context_snapshot)
+        _research_inputs[job_id] = (request, token)
+        job.update(status="running", error=None, phase="继续研究", detail="正在继承已保存的上下文",
+                   provider=_provider_summary(provider), failover_notice=None, wait_seconds=0)
+        started = dict(job)
+    threading.Thread(target=_run_research_job, args=(job_id, started["project_id"], request, provider, token),
+                     name=f"research-{job_id[-8:]}", daemon=True).start()
+    return started
+
+
+@router.post("/research/jobs/{job_id}/pause")
+def pause_research_job(job_id: str) -> dict[str, Any]:
+    with _research_lock:
+        job = _research_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "研究任务不存在")
+        if job["status"] != "running" or job["progress"] >= 72:
+            raise HTTPException(409, "只能在研究生成阶段暂停")
+        _research_inputs[job_id][1].cancel()
+        job.update(status="paused", phase="研究已暂停", detail="可继承已保存的知识库上下文继续。")
+        return dict(job)
 
 
 @router.get("/research/jobs/{job_id}")
@@ -341,11 +406,12 @@ def get_research_job(job_id: str) -> dict[str, Any]:
 def magic_bar(project_id: str, request: MagicRequest) -> WorkflowResponse:
     _project(project_id)
     try:
-        node, run_id, used_llm, message = get_container().workflow.magic(
-            project_id, request.node_ids, request.instruction, request.output_type,
-            negative_prompt=request.negative_prompt, web_search=request.web_search,
-            upstream_depth=request.upstream_depth,
-        )
+        with provider_scope(_select_provider(request.provider_id)):
+            node, run_id, used_llm, message = get_container().workflow.magic(
+                project_id, request.node_ids, request.instruction, request.output_type,
+                negative_prompt=request.negative_prompt, web_search=request.web_search,
+                upstream_depth=request.upstream_depth,
+            )
     except WebToolError as exc:
         upstream = exc.as_dict()["http_status"]
         raise HTTPException(upstream if upstream and upstream >= 400 else 502, exc.as_dict()) from exc
@@ -382,19 +448,25 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
             reason = f"任务连续 {int(now - activity['at'])} 秒没有阶段或模型活动" if now - activity["at"] >= MAGIC_IDLE_SECONDS else "任务超过 60 分钟总时限"
             message = reason + "，已停止等待。可在任务详情查看日志并重试。线程诊断：" + location
             with _magic_lock:
-                current = workspace.get_magic_job(job_id)
+                current = workspace.get_magic_job(job_id, include_snapshot=False)
                 if finished.is_set() or token.event.is_set() or not current or current["status"] != "running" or current["attempt"] != attempt:
                     return
                 token.failure = message
                 token.cancel()
                 workspace.update_magic_job(job_id, expected_attempt=attempt, status="failed", phase="生成失败",
                     detail=safe_log(message), error=safe_log(message),
+                    context_snapshot={**token.context_snapshot, "partial_body": token.partial_output},
                     metrics={"stage": "task_watchdog", "app_version": "0.3.32", "elapsed_seconds": round(now - started, 1)},
                     result={"completed_draft": token.completed_draft, "partial_body": token.partial_output, "incomplete": True})
             return
     threading.Thread(target=watch, name=f"task-watch-{job_id[-8:]}", daemon=True).start()
+    def switched(replacement, message):
+        token.check()
+        workspace.update_magic_job(job_id, expected_attempt=attempt, provider=_provider_summary(replacement),
+                                   detail=message, metrics={"stage": "provider_failover"}, level="warning")
+
     try:
-        with cancellation_scope(token), provider_scope(provider):
+        with cancellation_scope(token), provider_task_scope(provider, switched):
             def progress(percent: int, phase: str, detail: str) -> None:
                 token.check()
                 activity["at"] = time.monotonic()
@@ -414,11 +486,16 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
             def save_draft(body: str) -> None:
                 token.check()
                 activity["at"] = time.monotonic()
+                token.context_snapshot.update(completed_draft=body, stage_completed="draft_ready")
                 workspace.update_magic_job(job_id, expected_attempt=attempt,
                     detail="完整草稿已保存，可在任务详情查看；正在核对简报",
+                    context_snapshot=token.context_snapshot,
                     result={"completed_draft": body, "draft_status": "待简报核对"})
 
             token.on_draft = save_draft
+            token.on_context = lambda snapshot: workspace.update_magic_job(
+                job_id, expected_attempt=attempt, context_snapshot=snapshot,
+            )
             token.on_network = network_report
             token.on_telemetry = telemetry
 
@@ -445,7 +522,9 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
             if node is not None:
                 workspace.delete_node(project_id, node["id"])
             return
-        workspace.update_magic_job(job_id, expected_attempt=attempt, status="failed", phase="生成失败", detail=safe_log(str(exc)), error=safe_log(str(exc)),
+        failure = friendly_model_error(exc, fallback=safe_log(str(exc)))
+        workspace.update_magic_job(job_id, expected_attempt=attempt, status="failed", phase="生成失败", detail=failure, error=failure,
+                                   context_snapshot={**token.context_snapshot, "partial_body": token.partial_output},
                                    metrics={"exception_type": type(exc).__name__, "elapsed_seconds": round(time.monotonic() - started, 1)},
                                    result={"completed_draft": token.completed_draft, "draft_status": "简报核对未完成，不能视为定稿", "partial_body": token.partial_output, "incomplete": True, **({"failure": safe_log(exc.as_dict())} if isinstance(exc, WebToolError) else {})})
     finally:
@@ -456,7 +535,8 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
 
 
 def _provider_summary(provider: dict[str, Any] | None) -> dict[str, Any]:
-    return {key: provider.get(key) for key in ("id", "name", "model_name", "base_url")} | {
+    return {key: provider.get(key) for key in ("id", "model_name")} | {
+        "name": provider_name(provider),
         "network_mode": (provider.get("extra") or {}).get("network_mode", "auto"),
         "context_window": context_window(provider),
         "reasoning_mode": (provider.get("extra") or {}).get("reasoning_mode", "default"),
@@ -465,8 +545,9 @@ def _provider_summary(provider: dict[str, Any] | None) -> dict[str, Any]:
 
 def _launch_magic_job(job: dict[str, Any], request: MagicRequest, provider: dict[str, Any] | None) -> None:
     token = CancellationToken()
+    token.context_snapshot = job.get("context_snapshot") or {}
     with _magic_lock:
-        current = get_container().workspace.get_magic_job(job["job_id"])
+        current = get_container().workspace.get_magic_job(job["job_id"], include_snapshot=False)
         if not current or current["status"] != "running" or current["attempt"] != job["attempt"]:
             return
         _magic_tokens[job["job_id"]] = token
@@ -486,7 +567,7 @@ def start_magic_job(project_id: str, request: MagicRequest) -> dict[str, Any]:
         active = [job for job in workspace.list_magic_jobs(project_id) if job["status"] == "running"]
         if any(set(job["node_ids"]) == set(request.node_ids) for job in active):
             raise HTTPException(409, "这些节点已有正在运行的生成任务")
-        provider = workspace.active_provider()
+        provider = _select_provider(request.provider_id)
         job = workspace.create_magic_job(project_id, request.node_ids, request.model_dump(), _provider_summary(provider))
     for node_id in request.node_ids:
         node = workspace.get_node(node_id)
@@ -497,21 +578,38 @@ def start_magic_job(project_id: str, request: MagicRequest) -> dict[str, Any]:
             metadata["ai_prompt_history"] = history[-50:]
             workspace.update_node(project_id, node_id, {"metadata": metadata})
     _launch_magic_job(job, request, provider)
-    return job
+    return _public_magic_job(job)
 
 
 @router.get("/projects/{project_id}/magic/jobs")
 def list_magic_jobs(project_id: str) -> list[dict[str, Any]]:
     _project(project_id)
-    return get_container().workspace.list_magic_jobs(project_id)
+    return [_public_magic_job(job) for job in get_container().workspace.list_magic_jobs(project_id)]
+
+
+def _public_magic_job(job: dict[str, Any]) -> dict[str, Any]:
+    if not job:
+        return job
+    provider = {key: job["provider"][key] for key in ("id", "name", "model_name", "context_window", "reasoning_mode", "network_mode") if key in job.get("provider", {})}
+    public = {key: value for key, value in job.items() if key != "context_snapshot"} | {
+        "provider": provider,
+    }
+    if settings_are_managed(get_container()):
+        provider.pop("network_mode", None)
+        for field in ("detail", "error", "events"):
+            if field in public:
+                public[field] = managed_task_log(public[field])
+        if isinstance(public.get("result"), dict) and public["result"].get("failure"):
+            public["result"] = {**public["result"], "failure": managed_task_log(public["result"]["failure"])}
+    return public
 
 
 @router.get("/magic/jobs/{job_id}")
 def get_magic_job(job_id: str) -> dict[str, Any]:
-    job = get_container().workspace.get_magic_job(job_id)
+    job = get_container().workspace.get_magic_job(job_id, include_snapshot=False)
     if not job:
         raise HTTPException(404, "任务不存在")
-    return job
+    return _public_magic_job(job)
 
 
 @router.delete("/magic/jobs/{job_id}", status_code=204)
@@ -530,12 +628,14 @@ def delete_magic_job(job_id: str) -> Response:
 @router.get("/magic/jobs/{job_id}/logs/export")
 def export_magic_logs(job_id: str, format: str = Query(default="txt", pattern="^(txt|json)$")) -> StreamingResponse:
     workspace = get_container().workspace
-    job = workspace.get_magic_job(job_id)
+    job = workspace.get_magic_job(job_id, include_snapshot=False)
     if not job:
         raise HTTPException(404, "任务不存在")
     from app.cloud_deployment import utc_output
-    events = utc_output(safe_log(workspace.magic_job_logs(job_id)))
-    header = safe_log({key: job.get(key) for key in ("job_id", "project_id", "node_ids", "status", "phase", "progress", "detail", "error", "created_at", "updated_at", "attempt", "provider", "request")})
+    redactor = managed_task_log if settings_are_managed(get_container()) else safe_log
+    events = utc_output(redactor(workspace.magic_job_logs(job_id)))
+    public = _public_magic_job(job)
+    header = safe_log({key: public.get(key) for key in ("job_id", "project_id", "node_ids", "status", "phase", "progress", "detail", "error", "created_at", "updated_at", "attempt", "provider", "request")})
     header = utc_output(header)
     def lines():
         if format == "json":
@@ -561,17 +661,17 @@ def cancel_magic_job(job_id: str) -> dict[str, Any]:
 def _stop_magic_job(job_id: str, status: str) -> dict[str, Any]:
     workspace = get_container().workspace
     with _magic_lock:
-        job = workspace.get_magic_job(job_id)
+        job = workspace.get_magic_job(job_id, include_snapshot=False)
         if not job:
             raise HTTPException(404, "任务不存在")
-        if not workspace.stop_magic_job(job_id, status):
-            raise HTTPException(409, "当前任务状态不支持该操作")
         token = _magic_tokens.get(job_id)
+        if not workspace.stop_magic_job(job_id, status, partial_body=token.partial_output if token else ""):
+            raise HTTPException(409, "当前任务状态不支持该操作")
         if token:
             token.event.set()
     if token:
         token.cancel()
-    return workspace.get_magic_job(job_id) or {}
+    return _public_magic_job(workspace.get_magic_job(job_id, include_snapshot=False) or {})
 
 
 @router.post("/magic/jobs/{job_id}/pause")
@@ -580,15 +680,17 @@ def pause_magic_job(job_id: str) -> dict[str, Any]:
 
 
 @router.post("/magic/jobs/{job_id}/resume")
-def resume_magic_job(job_id: str, request: MagicRequest | None = None) -> dict[str, Any]:
+def resume_magic_job(job_id: str, request: MagicRequest | ResumeResearchRequest | None = None) -> dict[str, Any]:
     workspace = get_container().workspace
     job = workspace.get_magic_job(job_id)
     if not job:
         raise HTTPException(404, "任务不存在")
-    if request is None:
+    previous = job.get("request", {})
+    if request is None or isinstance(request, ResumeResearchRequest):
         if not job.get("request"):
             raise HTTPException(422, "旧版任务没有保存创作要求，请在任务详情中填写 Prompt 后重试")
-        request = MagicRequest.model_validate(job["request"])
+        provider_id = request.provider_id if request else None
+        request = MagicRequest.model_validate({**previous, "provider_id": provider_id})
     if set(request.node_ids) != set(job["node_ids"]):
         raise HTTPException(422, "重试任务必须使用原输入节点")
     if any(not (node := workspace.get_node(node_id)) or node["project_id"] != job["project_id"] for node_id in request.node_ids):
@@ -599,12 +701,13 @@ def resume_magic_job(job_id: str, request: MagicRequest | None = None) -> dict[s
         if any(other["job_id"] != job_id and other["status"] == "running" and set(other["node_ids"]) == set(job["node_ids"])
                for other in workspace.list_magic_jobs(job["project_id"])):
             raise HTTPException(409, "这些节点已有其他运行中的任务")
-        provider = workspace.active_provider()
-        if not workspace.restart_magic_job(job_id, request.model_dump(), _provider_summary(provider)):
+        provider = _select_provider(request.provider_id)
+        inherit = bool(previous) and MagicRequest.model_validate(previous).model_dump(exclude={"provider_id"}) == request.model_dump(exclude={"provider_id"})
+        if not workspace.restart_magic_job(job_id, request.model_dump(), _provider_summary(provider), inherit=inherit):
             raise HTTPException(409, "只有暂停、失败或取消的任务可以继续或重试")
         updated = workspace.get_magic_job(job_id) or {}
     _launch_magic_job(updated, request, provider)
-    return updated
+    return _public_magic_job(updated)
 
 
 @router.post("/projects/{project_id}/nodes/{node_id}/generate", response_model=WorkflowResponse)
@@ -665,12 +768,14 @@ def delete_asset(project_id: str, asset_id: str) -> Response:
     return Response(status_code=204)
 
 
+@router.get("/admin/content-formats", dependencies=admin_only)
 @router.get("/content-formats")
 def content_formats(accept_language: str = Header(default="zh-CN")) -> list[dict[str, Any]]:
     return list_content_formats(get_container().workspace, language=accept_language)
 
 
-@router.put("/content-formats")
+@router.put("/admin/content-formats", dependencies=admin_only)
+@router.put("/content-formats", dependencies=managed_only)
 def save_content_formats(request: ContentFormatsRequest) -> list[dict[str, Any]]:
     items = [item.model_dump() for item in request.formats]
     if len({item["id"] for item in items}) != len(items):

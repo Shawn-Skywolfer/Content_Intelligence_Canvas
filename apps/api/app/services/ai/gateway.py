@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import ssl
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,17 +22,24 @@ from app.services.ai.context_budget import (
 
 from app.repositories.workspace import WorkspaceRepository
 from app.services.ai.secret_store import LocalSecretStore
+from app.services.ai.provider_health import (
+    ProviderHealthTracker, ProviderHTTPError, ProviderUnavailable, failure_summary, provider_name,
+)
 
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 logger = logging.getLogger(__name__)
 _task_provider: ContextVar[dict[str, Any] | None] = ContextVar("task_provider", default=None)
+_task_failover: ContextVar[TaskProvider | None] = ContextVar("task_failover", default=None)
 _completion_policy: ContextVar[dict[str, Any]] = ContextVar("completion_policy", default={})
 PLANNING_TIMEOUTS = {"wiki_plan": 150, "relation_plan": 120, "wiki_map": 150, "brief_review": 150}
 
 
-class ModelRequestTimeout(RuntimeError):
+class ModelRequestTimeout(ProviderUnavailable):
     """A bounded call failed; the parent task may recover using completed work."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, reason="timeout")
 
 
 @contextmanager
@@ -52,14 +60,68 @@ def provider_scope(provider: dict[str, Any] | None):
         _task_provider.reset(marker)
 
 
-class ProviderConnectionError(RuntimeError):
+class ProviderConnectionError(ProviderUnavailable):
     """A readable aggregate of the connection routes attempted for one provider request."""
+
+class TaskProvider:
+    """Share the current model and failed candidates with concurrent Wiki calls."""
+
+    def __init__(self, provider, on_switch) -> None:
+        self.provider = provider
+        self.on_switch = on_switch
+        self.failed: set[str] = set()
+        self.lock = threading.Lock()
+
+    def switch(self, gateway, failed, summary, *, input_tokens=0):
+        with self.lock:
+            self.failed.add(failed["id"])
+            if self.provider and self.provider["id"] != failed["id"]:
+                return self.provider if self.provider["id"] not in self.failed else None
+            repository = gateway.repository
+            if not repository.get_setting("auto_failover", gateway.auto_failover):
+                return None
+            replacement = gateway.health.alternative(
+                (candidate for candidate in repository.list_providers()
+                 if input_tokens + safety_margin(context_window(candidate))
+                 + min(int(candidate.get("max_tokens", 3000)), MIN_OUTPUT_TOKENS) <= context_window(candidate)),
+                self.failed,
+                internal_only=repository.get_setting("protect_internal_data", True),
+            )
+            if replacement:
+                self.provider = replacement
+                self.on_switch(
+                    replacement,
+                    f"模型 {provider_name(failed)} 响应异常（{summary}），已自动热切换至备选模型 "
+                    f"{provider_name(replacement)} 并继承已有上下文继续执行。",
+                )
+            return replacement
+
+
+@contextmanager
+def provider_task_scope(provider, on_switch):
+    marker = _task_failover.set(TaskProvider(provider, on_switch))
+    try:
+        yield
+    finally:
+        _task_failover.reset(marker)
 
 
 class AIProviderGateway:
     def __init__(self, repository: WorkspaceRepository, secrets: LocalSecretStore) -> None:
         self.repository = repository
         self.secrets = secrets
+        self.health = ProviderHealthTracker()
+        self.auto_failover = False
+
+    def select_provider(self, provider_id: str | None) -> dict[str, Any] | None:
+        if not provider_id:
+            return self.repository.active_provider()
+        provider = self.repository.get_provider(provider_id)
+        if not provider or not provider["enabled"] or not (provider.get("extra") or {}).get("user_selectable", True):
+            raise ValueError("所选模型不可用，请重新选择")
+        if self.repository.get_setting("protect_internal_data", True) and provider["is_external"]:
+            raise PermissionError("数据保护已开启，请选择内部模型")
+        return provider
 
     @staticmethod
     def _chat_url(base_url: str) -> str:
@@ -404,6 +466,11 @@ class AIProviderGateway:
             reasoning_only = self._has_reasoning(payload) and not content
             usage = payload.get("usage") if isinstance(payload, dict) else None
             detail = "模型已返回文本" if content else ("输出额度耗尽，只有思考内容；可提高测试输出 token 或换用非推理测试模型" if reasoning_only or finish_reason == "length" else "接口返回 HTTP 200，但未返回文本；请核对模型 ID 与响应格式")
+            if provider.get("id"):
+                if content and finish_reason != "length":
+                    self.health.reset(provider["id"])
+                else:
+                    self.health.failure(provider["id"], "模型输出额度已耗尽" if finish_reason == "length" or reasoning_only else "模型未返回正文")
             return {
                 "reachable": True,
                 "authenticated": True,
@@ -424,6 +491,8 @@ class AIProviderGateway:
             }
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
+            if provider.get("id") and (summary := failure_summary(exc)):
+                self.health.failure(provider["id"], summary)
             return {
                 "reachable": True,
                 "authenticated": status not in {401, 403},
@@ -438,6 +507,8 @@ class AIProviderGateway:
                 "message": self._http_error_message("模型调用失败", exc.response),
             }
         except Exception as exc:  # Provider error must not crash the workspace.
+            if provider.get("id") and (summary := failure_summary(exc)):
+                self.health.failure(provider["id"], summary)
             return {
                 "reachable": False,
                 "authenticated": False,
@@ -491,9 +562,40 @@ class AIProviderGateway:
         *,
         provider: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, str]]:
-        provider = provider or _task_provider.get() or self.repository.active_provider()
+        task = _task_failover.get() if provider is None else None
+        provider = provider or (task.provider if task else None) or _task_provider.get() or self.repository.active_provider()
         if not provider:
             raise RuntimeError("尚未配置可用的大模型")
+        input_tokens = estimate_tokens(system) + estimate_tokens(user) + 24
+        if task and provider.get("id") and self.health.status(provider["id"])["health_status"] == "cooldown":
+            replacement = task.switch(self, provider, "模型正在冷却", input_tokens=input_tokens)
+            if replacement is None:
+                raise ProviderUnavailable("模型正在冷却，可换用其他模型继续或稍后重试", reason="cooldown")
+            provider = replacement
+        attempted: set[str] = set()
+        while True:
+            check_cancelled()
+            provider_id = provider.get("id")
+            if provider_id:
+                attempted.add(provider_id)
+            try:
+                result = self._complete_for_provider(system, user, provider)
+            except Exception as exc:
+                check_cancelled()
+                summary = failure_summary(exc)
+                if not summary or not provider_id:
+                    raise
+                self.health.failure(provider_id, summary)
+                replacement = task.switch(self, provider, summary, input_tokens=input_tokens) if task else None
+                if not replacement or replacement["id"] in attempted:
+                    raise
+                provider = replacement
+            else:
+                if provider_id:
+                    self.health.reset(provider_id)
+                return result
+
+    def _complete_for_provider(self, system: str, user: str, provider: dict[str, Any]) -> tuple[str, dict[str, str]]:
         if self.repository.get_setting("protect_internal_data", True) and provider.get("is_external"):
             raise PermissionError("数据保护已开启，不能把内部知识发送给外部模型")
         check_cancelled()
@@ -550,14 +652,15 @@ class AIProviderGateway:
         text = self._extract_content(response_payload)
         if not text.strip():
             if choice.get("finish_reason") == "length" or self._has_reasoning(response_payload):
-                raise RuntimeError("模型输出额度耗尽，尚未返回正文（思考过程占用了输出预算）。请提高最大输出 token，或关闭思考模式后重试")
-            raise RuntimeError("大模型返回了空内容")
+                raise ProviderUnavailable("模型输出额度耗尽，尚未返回正文（思考过程占用了输出预算）。请提高最大输出 token，或关闭思考模式后重试", reason="budget")
+            raise ProviderUnavailable("大模型返回了空内容", reason="empty")
         if choice.get("finish_reason") == "length":
-            raise RuntimeError("模型达到输出或上下文长度上限，结果不完整。请提高最大输出 token 或缩小上下文后重试")
+            raise ProviderUnavailable("模型达到输出或上下文长度上限，结果不完整。请提高最大输出 token 或缩小上下文后重试", reason="budget")
         return text, {"provider": provider["name"], "model": provider["model_name"]}
 
     def context_window(self) -> int:
-        return context_window(_task_provider.get() or self.repository.active_provider())
+        task = _task_failover.get()
+        return context_window((task.provider if task else None) or _task_provider.get() or self.repository.active_provider())
 
     def _complete_response(self, provider: dict[str, Any], payload: dict[str, Any], network_mode: str,
                            proxy_url: str | None, username: str | None, password: str | None,
@@ -626,7 +729,7 @@ class AIProviderGateway:
                 captured.set()
                 state.update(stage="parsing", http_status=response.status_code)
                 if response.status_code >= 400:
-                    raise RuntimeError(self._http_error_message("模型请求失败", response))
+                    raise ProviderHTTPError(response.status_code, self._http_error_message("模型请求失败", response))
                 result = response.json()
                 if not isinstance(result, dict):
                     raise RuntimeError("模型返回了无效的 JSON 对象")

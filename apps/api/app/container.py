@@ -8,6 +8,7 @@ from app.repositories.knowledge_manifest import KnowledgeManifestRepository
 from app.repositories.lance_chunk_store import LanceChunkStore
 from app.repositories.workspace import WorkspaceRepository
 from app.services.ai.gateway import AIProviderGateway
+from app.services.ai.provider_health import ProviderHealthTracker
 from app.services.ai.provider_tests import ProviderTestJobs
 from app.services.ai.secret_store import LocalSecretStore
 from app.services.knowledge.chunker import HeadingAwareChunker
@@ -19,6 +20,7 @@ from app.services.knowledge.refresh_jobs import KnowledgeRefreshJobs
 from app.services.retrieval.embedding import LocalHashEmbeddingProvider
 from app.services.retrieval.hybrid import HybridRetrievalService
 from app.services.workflow import ContentWorkflowService
+from app.services.studio import StudioService
 from app.services.network_settings import NetworkSettings
 from app.services.mcp_search import McpSearchService
 from app.services.deepseek_web import DeepSeekWebService, DeepSeekWebTestJobs, WebSearchService
@@ -33,6 +35,7 @@ class AppContainer:
         self.manifest.interrupt_source_parses()
         self.workspace = WorkspaceRepository(settings.data_dir / "app.db")
         self.workspace.interrupt_magic_jobs()
+        self.workspace.interrupt_studio_jobs()
         self.secrets = LocalSecretStore(settings.data_dir / "secrets.json")
         self.network = NetworkSettings(self.workspace, self.secrets)
         self.network.migrate_inheritance()
@@ -52,6 +55,8 @@ class AppContainer:
             self.manifest, self.chunk_store, self.embeddings, settings.retrieval
         )
         self.ai = AIProviderGateway(self.workspace, self.secrets)
+        self.ai.auto_failover = settings.auto_failover
+        self.ai.health = ProviderHealthTracker(settings.provider_failure_threshold, settings.provider_cooldown_seconds)
         self.provider_tests = ProviderTestJobs(self.ai)
         self.agent_context = AgentContextService(self.manifest, self.ai)
         self.refresh_jobs = KnowledgeRefreshJobs(self.manifest, self.indexer, self.agent_context)
@@ -64,6 +69,7 @@ class AppContainer:
             self.workspace, self.retrieval, self.chunk_store, self.ai, self.wiki_reasoning,
             self.web_search,
         )
+        self.studio = StudioService(self.manifest, self.chunk_store, self.ai, self.wiki_reasoning, self.web_search)
 
 
 _container_lock = threading.Lock()

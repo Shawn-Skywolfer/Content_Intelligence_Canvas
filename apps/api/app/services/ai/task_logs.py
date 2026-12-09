@@ -15,3 +15,16 @@ def safe_log(value: Any) -> Any:
     if isinstance(value, list):
         return [safe_log(item) for item in value]
     return value
+
+
+def managed_task_log(value: Any) -> Any:
+    def redact(item: Any) -> Any:
+        if isinstance(item, str):
+            return re.sub(r"https?://[^\s\"'<>，。；）]+", "[地址已隐藏]", item, flags=re.IGNORECASE)
+        if isinstance(item, dict):
+            return {key: redact(val) for key, val in item.items()}
+        if isinstance(item, list):
+            return [redact(val) for val in item]
+        return item
+
+    return redact(safe_log(value))

@@ -112,9 +112,18 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'POST /usage/track': return json({ ok: true });
         case 'GET /settings/security': return json({ protect_internal_data: true });
         case 'GET /knowledge/policy': return json({ admin_managed_knowledge: managedKnowledge });
+        case 'GET /system/policy': return json({
+          admin_managed_knowledge: managedKnowledge, admin_managed_settings: false, auto_failover: false, server_mode: true,
+        });
         case 'GET /settings/mcp-search': return browserErrors ? json({ detail: 'fixture 503' }, 503) : json({});
         case 'GET /content-formats': return json([]);
         case 'GET /providers': return json(providers);
+        case 'GET /providers/available': return json(providers.filter(provider => provider.enabled).map(provider => ({
+          id: provider.id, display_name: provider.name, model_name: provider.model_name, is_default: provider.id === active,
+          is_external: provider.is_external, context_window: provider.context_window ?? 262144, reasoning_mode: 'default',
+          description: '', priority: 100, health_status: 'healthy', consecutive_failures: 0, cooldown_remaining_seconds: 0,
+          last_error_summary: null,
+        })));
         case 'GET /providers/active': return json({ provider_id: active, model_name: byId(active).model_name });
         case 'POST /providers': {
           assert(configure && data.name.startsWith('[AUTOTEST-Model-') && !data.id);
