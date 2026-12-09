@@ -68,7 +68,7 @@ export type ContentAsset = {
 export type ContentFormat = { id: string; name: string; positive_prompt: string; negative_prompt: string };
 export type Provider = {
   id: string; name: string; protocol: string; base_url: string; model_name: string; enabled: boolean;
-  is_external: boolean; temperature: number; max_tokens: number; timeout_seconds: number;
+  is_external: boolean; temperature: number; max_tokens: number; context_window?: number; timeout_seconds: number;
   extra: Record<string, unknown>; has_api_key: boolean; has_proxy_password: boolean; created_at: string; updated_at: string;
 };
 export type ProviderTestJob = { job_id: string; provider_id: string; status: "running" | "completed"; phase: string; started_at: number; elapsed_seconds: number; result: Record<string, unknown> | null };
@@ -97,7 +97,7 @@ export type MagicJob = {
   job_id: string; project_id: string; node_ids: string[]; status: "running" | "completed" | "failed" | "cancelled" | "paused";
   progress: number; phase: string; detail: string; error?: string | null; created_at: string;
   updated_at?: string; attempt?: number; request?: Record<string, unknown>;
-  provider?: { id?: string; name?: string; model_name?: string; base_url?: string; network_mode?: string };
+  provider?: { id?: string; name?: string; model_name?: string; base_url?: string; network_mode?: string; context_window?: number; reasoning_mode?: string };
   events?: Array<{ at: string; attempt: number; phase: string; detail: string; level?: string; metrics?: Record<string, unknown> }>;
   result?: { node?: CanvasNode; run_id?: string; used_llm?: boolean; message?: string; failure?: WebFailure } | null;
 };
@@ -175,7 +175,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function formatApiError(value: unknown): string {
-  const labels: Record<string, string> = { name: t("配置名称"), base_url: t("接口地址"), api_key: "API Key", model_name: t("模型 ID"), protocol: t("接口协议"), temperature: t("温度"), max_tokens: t("最大输出 token"), timeout_seconds: t("请求超时") };
+  const labels: Record<string, string> = { name: t("配置名称"), base_url: t("接口地址"), api_key: "API Key", model_name: t("模型 ID"), protocol: t("接口协议"), temperature: t("温度"), max_tokens: t("最大输出 token"), context_window: t("模型上下文窗口（token）"), timeout_seconds: t("请求超时") };
   if (typeof value === "string") return uiMessage(value);
   if (Array.isArray(value)) return value.map((item) => {
     if (item && typeof item === "object" && "msg" in item) {

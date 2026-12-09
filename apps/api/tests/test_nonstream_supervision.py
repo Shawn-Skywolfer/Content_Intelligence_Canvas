@@ -86,9 +86,9 @@ def test_planning_budget_preserves_full_guides_and_final_generation_config(tmp_p
         gateway.complete("完整阅读", full_guides, provider=provider)
     gateway.complete("最终写作", "原始 Wiki", provider=provider)
     assert captured[0]["json_payload"]["messages"][1]["content"] == full_guides
-    assert captured[0]["json_payload"]["max_tokens"] == 2048
-    assert captured[0]["json_payload"]["thinking"] == {"type": "disabled"}
-    assert captured[0]["timeout"] == 75
-    assert captured[1]["json_payload"]["max_tokens"] == 393216
+    assert captured[0]["json_payload"]["max_tokens"] == 16384
+    assert captured[0]["json_payload"]["thinking"] == {"type": "enabled"}
+    assert captured[0]["timeout"] == 240
+    assert 250000 < captured[1]["json_payload"]["max_tokens"] < 262144
     assert captured[1]["json_payload"]["thinking"] == {"type": "enabled"}
     assert provider["timeout_seconds"] == 300

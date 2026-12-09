@@ -61,8 +61,11 @@ class WikiOriginalReader:
                                     "title": str((chunk or {}).get("title") or ref.get("title") or target.stem),
                                     "text": text, "content_chars": len(text), "read_mode": "full_document",
                                     "related_chunk_ids": [], "referenced_by_node_ids": [],
-                                    "references": list((chunk or {}).get("references") or ref.get("references") or [])}
+                                    "references": []}
             doc = result[identity]
+            for anchor in [*((chunk or {}).get("references") or []), *(ref.get("references") or [])]:
+                if anchor not in doc["references"]:
+                    doc["references"].append(anchor)
             if chunk_id and chunk_id not in doc["related_chunk_ids"]:
                 doc["related_chunk_ids"].append(chunk_id)
             for node_id in ref.get("referenced_by_node_ids", []):

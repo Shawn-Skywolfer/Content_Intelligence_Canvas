@@ -25,6 +25,7 @@ from app.services.content_formats import list_content_formats
 from app.services.knowledge.indexer import source_id_for_path
 from app.services.network_settings import NetworkSettings
 from app.services.ai.gateway import AIProviderGateway, ProviderConnectionError
+from app.services.ai.context_budget import context_window
 import time
 
 from app.services.deepseek_web import DeepSeekWebService
@@ -122,6 +123,7 @@ def _provider_response(provider: dict[str, Any]) -> ProviderConfigResponse:
     proxy_password_ref = safe_extra.pop("proxy_password_ref", None)
     safe_extra.pop("proxy_password", None)
     safe_provider["extra"] = safe_extra
+    safe_provider["context_window"] = context_window(provider)
     return ProviderConfigResponse(
         **safe_provider,
         has_api_key=bool(provider.get("secret_ref")),
@@ -166,6 +168,8 @@ def save_provider(request: ProviderConfigRequest) -> ProviderConfigResponse:
     extra = dict(values.get("extra") or {})
     proxy_password = str(extra.pop("proxy_password", "") or "")
     existing_extra = existing.get("extra", {}) if existing else {}
+    if "context_window" in existing_extra and "context_window" not in extra:
+        extra["context_window"] = existing_extra["context_window"]
     if proxy_password:
         extra["proxy_password_ref"] = container.secrets.set(
             proxy_password,

@@ -242,7 +242,8 @@ class ProviderConfigRequest(BaseModel):
     is_external: bool = True
     temperature: float = Field(default=0.3, ge=0, le=2)
     max_tokens: int = Field(default=3000, ge=1, le=393216)
-    timeout_seconds: int = Field(default=60, ge=5, le=300)
+    context_window: int | None = Field(default=None, ge=8192, le=2097152)
+    timeout_seconds: int = Field(default=60, ge=5, le=600)
     extra: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("base_url")
@@ -264,6 +265,7 @@ class ProviderConfigResponse(BaseModel):
     is_external: bool
     temperature: float
     max_tokens: int
+    context_window: int
     timeout_seconds: int
     extra: dict[str, Any]
     has_api_key: bool
@@ -276,7 +278,7 @@ class ProviderModelDiscoveryRequest(BaseModel):
     provider_id: str | None = None
     base_url: str = Field(min_length=5, max_length=500)
     api_key: str | None = Field(default=None, max_length=1000)
-    timeout_seconds: int = Field(default=60, ge=5, le=300)
+    timeout_seconds: int = Field(default=60, ge=5, le=600)
     network_mode: Literal["inherit", "auto", "direct", "system_proxy", "custom_proxy"] = "inherit"
     proxy_url: str | None = Field(default=None, max_length=500)
     proxy_username: str | None = Field(default=None, max_length=300)

@@ -13,6 +13,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Response, Query, Header
 from fastapi.responses import StreamingResponse
 from app.services.ai.task_logs import safe_log
+from app.services.ai.context_budget import context_window
 
 from app.container import get_container
 from app.schemas.workspace import (
@@ -450,7 +451,9 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
 
 def _provider_summary(provider: dict[str, Any] | None) -> dict[str, Any]:
     return {key: provider.get(key) for key in ("id", "name", "model_name", "base_url")} | {
-        "network_mode": (provider.get("extra") or {}).get("network_mode", "auto")
+        "network_mode": (provider.get("extra") or {}).get("network_mode", "auto"),
+        "context_window": context_window(provider),
+        "reasoning_mode": (provider.get("extra") or {}).get("reasoning_mode", "default"),
     } if provider else {}
 
 

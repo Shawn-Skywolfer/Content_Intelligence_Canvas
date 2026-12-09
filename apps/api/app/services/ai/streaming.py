@@ -13,10 +13,14 @@ from typing import Any
 
 import httpx
 
-from app.services.ai.cancellation import check_cancelled, current_token
+from app.services.ai.cancellation import CancellationToken, cancellation_scope, check_cancelled, current_token
 
 
 class StreamUnsupported(RuntimeError):
+    pass
+
+
+class ThinkingUnsupported(RuntimeError):
     pass
 
 
@@ -27,11 +31,12 @@ class ModelStreamTimeout(RuntimeError):
 def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: dict[str, Any],
                    timeout: float, network_mode: str, proxy_url: str | None,
                    proxy_username: str | None, proxy_password: str | None,
-                   activity: dict[str, Any], emit: Any, stop: Event) -> dict[str, Any]:
+                   activity: dict[str, Any], emit: Any, stop: Event, metrics: dict[str, Any],
+                   update_partial: Any) -> dict[str, Any]:
     token = current_token()
     started = time.monotonic()
     call_id = uuid.uuid4().hex[:12]
-    state: dict[str, Any] = {"call_id": call_id, "stage": "connecting", "model": payload["model"],
+    state: dict[str, Any] = {**metrics, "call_id": call_id, "stage": "connecting", "model": payload["model"],
                              "max_tokens": payload.get("max_tokens"), "content_chars": 0,
                              "reasoning_chars": 0, "chunks": 0}
     last_emit = 0.0
@@ -89,6 +94,8 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
                             if response.status_code >= 400:
                                 response.read()
                                 message = gateway._http_error_message("模型请求失败", response)
+                                if gateway.rejects_thinking(response, payload):
+                                    raise ThinkingUnsupported("供应商拒绝关闭思考的参数，移除该参数后重试")
                                 if response.status_code in {400, 422} and "stream" in message.lower():
                                     raise StreamUnsupported(message)
                                 if response.status_code in {407, 502, 503, 504} and index + 1 < len(routes):
@@ -153,8 +160,8 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
                                     received = True
                                     changed = state["stage"] != "output"
                                     parts.append(content)
-                                    if token and (changed or time.monotonic() - last_emit >= 1):
-                                        token.partial_output = "".join(parts)
+                                    if changed or time.monotonic() - last_emit >= 1:
+                                        update_partial(parts)
                                     state.update(stage="output", content_chars=state["content_chars"] + len(content))
                                     state["output_preview"] = (str(state.get("output_preview", "")) + content)[-240:]
                                     report(f"正在接收模型正文 · 已收到 {state['content_chars']} 字符", force=changed)
@@ -187,7 +194,7 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
             except (httpx.TransportError, ValueError, OSError) as exc:
                 check_cancelled()
                 message = gateway._connection_error(exc)
-                if received:
+                if received or isinstance(exc, httpx.ReadTimeout):
                     error_type = ModelStreamTimeout if isinstance(exc, httpx.ReadTimeout) else RuntimeError
                     raise error_type(f"模型生成中断：{message}。已接收草稿已保留，请重试") from exc
                 errors.append(f"{route}：{message}")
@@ -195,27 +202,48 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
         raise RuntimeError(f"模型网络连接失败：{'；'.join(errors)}。请检查全局网络、模型独立代理和超时设置")
     except Exception as exc:
         check_cancelled()
-        state["stage"] = "error"
-        report(str(exc), level="warning" if isinstance(exc, StreamUnsupported) else "error")
+        if isinstance(exc, StreamUnsupported):
+            state["stage"] = "fallback"
+            report("供应商不支持流式响应，改用普通调用；等待期间无法提供正文接收进度", level="warning")
+        elif isinstance(exc, ThinkingUnsupported):
+            state["stage"] = "fallback"
+            report(str(exc), level="warning")
+        else:
+            state["stage"] = "error"
+            report(str(exc), level="error")
         raise
+
+
+def _stream_timeouts(timeout: float) -> tuple[float, float]:
+    if timeout < 30:
+        return timeout, timeout
+    return min(max(timeout, 120), 240), min(max(timeout, 90), 180)
 
 
 def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: dict[str, Any],
                    timeout: float, network_mode: str, proxy_url: str | None,
-                   proxy_username: str | None, proxy_password: str | None) -> dict[str, Any]:
+                   proxy_username: str | None, proxy_password: str | None,
+                   deadline: float = 1800, metrics: dict[str, Any] | None = None) -> dict[str, Any]:
     """Keep socket reads and diagnostic persistence off the supervising task thread.
 
     Closing a Windows TLS stream is best effort: it must never be the mechanism
     that the task depends on to regain control after a stalled read.
     """
     token = current_token()
+    receiver_token = CancellationToken()
     stop = Event()
     outcome: Queue = Queue(maxsize=1)
     logs: Queue = Queue()
     drained = Event()
-    activity: dict[str, Any] = {"last_content": time.monotonic(), "parts": []}
-    idle_limit = max(5, min(float(timeout), 60))
     started = time.monotonic()
+    activity: dict[str, Any] = {"last_content": started, "parts": []}
+    first_limit, ongoing_limit = _stream_timeouts(timeout)
+    metrics = {**(metrics or {}), "deadline_seconds": deadline,
+               "first_response_timeout_seconds": min(first_limit, deadline), "idle_timeout_seconds": ongoing_limit}
+
+    def update_partial(parts: list[str]) -> None:
+        if token and metrics.get("call_stage", "generation") == "generation":
+            token.partial_output = "".join(parts)
 
     def emit(detail: str, metrics: dict[str, Any], level: str) -> None:
         if not stop.is_set():
@@ -240,10 +268,11 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
 
     def receive() -> None:
         try:
-            result = _receive_stream(gateway, url, headers=headers, payload=payload, timeout=timeout,
-                                     network_mode=network_mode, proxy_url=proxy_url,
-                                     proxy_username=proxy_username, proxy_password=proxy_password,
-                                     activity=activity, emit=emit, stop=stop)
+            with cancellation_scope(receiver_token):
+                result = _receive_stream(gateway, url, headers=headers, payload=payload, timeout=min(first_limit, deadline),
+                                         network_mode=network_mode, proxy_url=proxy_url,
+                                         proxy_username=proxy_username, proxy_password=proxy_password,
+                                         activity=activity, emit=emit, stop=stop, metrics=metrics, update_partial=update_partial)
             outcome.put((True, result))
         except BaseException as exc:
             outcome.put((False, exc))
@@ -266,8 +295,11 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
                     drained.wait(1)
                     check_cancelled()
                     return activity["result"]
-                idle = time.monotonic() - activity["last_content"]
-                if idle < idle_limit and time.monotonic() - started < 1800:
+                now = time.monotonic()
+                last_content = activity["last_content"]
+                idle = now - last_content
+                idle_limit = ongoing_limit if last_content > started else first_limit
+                if idle < idle_limit and now - started < deadline:
                     continue
                 # Include code locations, never frame locals or request contents.
                 frames = sys._current_frames()
@@ -278,7 +310,7 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
                     locations.append(thread.name + ": " + " > ".join(
                         f"{entry.filename.rsplit('/', 1)[-1]}:{entry.lineno}({entry.name})" for entry in stack))
                 reason = (f"模型连续 {int(idle)} 秒未返回新的正文或推理内容" if idle >= idle_limit
-                          else "本次模型调用已达到 30 分钟总时限")
+                          else f"本次模型调用已达到 {int(deadline)} 秒总时限")
                 message = reason + "，已停止等待；已接收草稿已保留。线程诊断：" + "；".join(locations)
                 raise ModelStreamTimeout(message)
             # Normally flush every diagnostic, but never join a blocked logger indefinitely.
@@ -289,9 +321,9 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
             raise value
     finally:
         stop.set()
-        if token:
-            token.partial_output = "".join(activity["parts"])
+        update_partial(activity["parts"])
         logs.put(None)
+        receiver_token.cancel()
         response = activity.get("response")
         if reader.is_alive() and response is not None:
             def close() -> None:

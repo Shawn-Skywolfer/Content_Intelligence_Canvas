@@ -31,7 +31,7 @@ def test_settings_round_trip_includes_local_keys_but_no_wiki_contents(tmp_path, 
     original = container(tmp_path / "first")
     monkeypatch.setattr(settings_api, "get_container", lambda: original)
     provider = settings_api.save_provider(ProviderConfigRequest(name="内部模型", base_url="https://example.org/v1",
-                                                                model_name="example", is_external=False,
+                                                                model_name="example", is_external=False, context_window=393216,
                                                                 api_key="local-test-key", extra={"reasoning_mode": "effort", "reasoning_effort": "high"}))
     original.workspace.set_setting("active_provider_id", provider.id)
     original.manifest.upsert_source("wiki-source", "我的 Wiki", str(vault))
@@ -42,6 +42,7 @@ def test_settings_round_trip_includes_local_keys_but_no_wiki_contents(tmp_path, 
     assert backup["deepseek_web"]["api_key"] == "test-web-key"
     assert "secret_ref" not in str(backup["deepseek_web"])
     assert backup["providers"][0]["api_key"] == "local-test-key"
+    assert backup["providers"][0]["context_window"] == 393216
     assert "私有知识原文" not in str(backup)
     assert "secret_ref" not in str(backup)
 
@@ -50,6 +51,7 @@ def test_settings_round_trip_includes_local_keys_but_no_wiki_contents(tmp_path, 
     result = settings_api.import_settings(backup)
     assert result["missing_paths"] == []
     assert restored.workspace.active_provider()["id"] == provider.id
+    assert settings_api.list_providers()[0].context_window == 393216
     assert restored.secrets.get(restored.workspace.get_provider(provider.id)["secret_ref"]) == "local-test-key"
     assert NetworkSettings(restored.workspace, restored.secrets).resolve()["proxy_password"] == "global-password"
     assert restored.deepseek_web.config()["enabled"] is True
