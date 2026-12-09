@@ -40,6 +40,10 @@ class Settings(BaseSettings):
     analytics_token_ttl_minutes: int = Field(default=480, validation_alias=AliasChoices("CIC_ANALYTICS_TOKEN_TTL_MINUTES"), gt=0, le=10080)
     stats_tz_offset_minutes: int = Field(default=480, validation_alias=AliasChoices("CIC_STATS_TZ_OFFSET_MINUTES"), ge=-840, le=840)
     admin_managed_knowledge: bool = Field(default=False, validation_alias="CIC_ADMIN_MANAGED_KNOWLEDGE")
+    admin_managed_settings: bool = Field(default=False, validation_alias="CIC_ADMIN_MANAGED_SETTINGS")
+    auto_failover: bool = Field(default=False, validation_alias="CIC_AUTO_FAILOVER")
+    provider_failure_threshold: int = Field(default=2, ge=1, validation_alias="CIC_PROVIDER_FAILURE_THRESHOLD")
+    provider_cooldown_seconds: int = Field(default=120, ge=0, validation_alias="CIC_PROVIDER_COOLDOWN_SECONDS")
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
 
     @field_validator("data_dir")

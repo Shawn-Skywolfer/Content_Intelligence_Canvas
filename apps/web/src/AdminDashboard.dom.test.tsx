@@ -97,6 +97,72 @@ async function signIn() {
 }
 
 describe("admin dashboard", () => {
+  it("administers model pool settings and policy using authenticated endpoints", async () => {
+    let providers: Record<string, unknown>[] = [];
+    let policy = { admin_managed_settings: false, auto_failover: false, admin_managed_knowledge: false, server_mode: true };
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path.startsWith("/api/admin/")) {
+        expect((options?.headers as Record<string, string>)["X-Admin-Token"]).toBe("test-token");
+      }
+      if (path.endsWith("/admin/settings/system-policy")) {
+        if (options?.method === "PUT") policy = { ...policy, ...JSON.parse(String(options.body)) };
+        return Response.json(policy);
+      }
+      if (path.endsWith("/admin/providers")) {
+        if (options?.method !== "POST") return Response.json(providers);
+        const values = JSON.parse(String(options.body));
+        const provider = { ...values, id: "managed-id", has_api_key: true, has_proxy_password: false };
+        providers = [provider];
+        return Response.json(provider);
+      }
+      if (path.endsWith("/providers/active")) return Response.json({ provider_id: null });
+      if (path.endsWith("/health/reset") || path.endsWith("/providers/health")) {
+        const healthy = { health_status: "healthy", consecutive_failures: 0, cooldown_remaining_seconds: 0 };
+        return Response.json(path.endsWith("/reset") ? healthy : { "managed-id": healthy });
+      }
+      if (path.endsWith("/activate")) return Response.json({ provider_id: "managed-id", model_name: "task" });
+      if (path.endsWith("/test/start")) return Response.json({ job_id: "provider-job", phase: "开始测试" });
+      if (path.endsWith("/test/jobs/provider-job")) return Response.json({
+        job_id: "provider-job", status: "completed", phase: "测试通过", elapsed_seconds: 1, result: { capability_test: true },
+      });
+      if (path.endsWith("/providers/managed-id") && options?.method === "DELETE") {
+        providers = [];
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/settings/security")) return Response.json({ protect_internal_data: true });
+      return baseFetch(input, options);
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<App />);
+      await signIn();
+      fireEvent.click(screen.getByRole("tab", { name: "模型与系统托管" }));
+      fireEvent.click(await screen.findByLabelText("开启全托管模式（前台隐藏技术设置）"));
+      await screen.findByText("系统策略已保存");
+      fireEvent.click(screen.getByLabelText("开启不可用模型自动热切换"));
+      await waitFor(() => expect(policy).toMatchObject({ admin_managed_settings: true, auto_failover: true }));
+
+      fireEvent.change(screen.getByLabelText("前台展示名"), { target: { value: "长文模型" } });
+      fireEvent.change(screen.getByLabelText("接口基础地址"), { target: { value: "https://internal.example/v1" } });
+      fireEvent.change(screen.getByLabelText("当前调用模型"), { target: { value: "task" } });
+      fireEvent.click(screen.getByRole("button", { name: "保存并设为默认" }));
+      await screen.findByText("已保存并设为默认调用模型");
+      expect(providers[0].extra).toMatchObject({ display_name: "长文模型", failover_enabled: true });
+      fireEvent.click(screen.getByLabelText("允许前台用户选择"));
+      fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+      await waitFor(() => expect(providers[0].extra).toMatchObject({ user_selectable: false }));
+      fireEvent.click(screen.getByText("短文本测试"));
+      fireEvent.click(screen.getByRole("button", { name: "短文本实测" }));
+      expect(await screen.findByText("通过：模型返回了文本")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "重置模型冷却" }));
+      await waitFor(() => expect(requestsTo("/health/reset")).toHaveLength(1));
+      fireEvent.click(screen.getByRole("button", { name: "删除配置" }));
+      await waitFor(() => expect(providers).toEqual([]));
+    } finally { confirm.mockRestore(); }
+  });
+
   it("manages Wiki policy, multiple ZIPs, parse progress, replacement, status and deletion", async () => {
     let managed = false;
     let sources: AdminSource[] = [];

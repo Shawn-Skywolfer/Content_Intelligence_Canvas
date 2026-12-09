@@ -156,6 +156,13 @@ class WorkspaceRepository:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS ix_magic_jobs_project ON magic_jobs(project_id,created_at);
+                CREATE TABLE IF NOT EXISTS studio_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    attempt INTEGER NOT NULL DEFAULT 1,
+                    state_json TEXT NOT NULL,
+                    context_snapshot_json TEXT NOT NULL DEFAULT '{}'
+                );
                 CREATE TABLE IF NOT EXISTS magic_job_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     job_id TEXT NOT NULL REFERENCES magic_jobs(job_id) ON DELETE CASCADE,
@@ -213,7 +220,9 @@ class WorkspaceRepository:
                 "request_json": "TEXT NOT NULL DEFAULT '{}'",
                 "provider_json": "TEXT NOT NULL DEFAULT '{}'",
                 "events_json": "TEXT NOT NULL DEFAULT '[]'",
+                "context_snapshot_json": "TEXT NOT NULL DEFAULT '{}'",
                 "attempt": "INTEGER NOT NULL DEFAULT 1",
+                "stage_completed": "TEXT",
             }.items():
                 if name not in job_columns:
                     db.execute(f"ALTER TABLE magic_jobs ADD COLUMN {name} {definition}")
@@ -937,15 +946,18 @@ class WorkspaceRepository:
         return self.get_magic_job(job_id) or {}
 
     def update_magic_job(self, job_id: str, expected_attempt: int | None = None, **changes: Any) -> None:
-        allowed = {"status", "progress", "phase", "detail", "error", "result"}
+        allowed = {"status", "progress", "phase", "detail", "error", "result", "context_snapshot", "provider"}
         values = {key: value for key, value in changes.items() if key in allowed}
-        if "result" in values:
-            values["result_json"] = json.dumps(values.pop("result"), ensure_ascii=False)
+        if "context_snapshot" in values:
+            values["stage_completed"] = values["context_snapshot"].get("stage_completed")
+        for field in ("result", "context_snapshot", "provider"):
+            if field in values:
+                values[f"{field}_json"] = json.dumps(values.pop(field), ensure_ascii=False)
         if not values:
             return
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM magic_jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = db.execute("SELECT status,attempt,phase,detail FROM magic_jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row or row["status"] != "running" or (expected_attempt is not None and row["attempt"] != expected_attempt):
                 return
             if any(key in changes for key in ("phase", "detail", "status")):
@@ -959,7 +971,7 @@ class WorkspaceRepository:
     def cancel_magic_job(self, job_id: str) -> bool:
         return self.stop_magic_job(job_id, "cancelled")
 
-    def stop_magic_job(self, job_id: str, status: str) -> bool:
+    def stop_magic_job(self, job_id: str, status: str, *, partial_body: str = "") -> bool:
         if status not in {"paused", "cancelled"}:
             raise ValueError("无效的任务状态")
         allowed = ("running",) if status == "paused" else ("running", "paused", "failed")
@@ -970,32 +982,41 @@ class WorkspaceRepository:
             row = db.execute("SELECT * FROM magic_jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row or row["status"] not in allowed:
                 return False
+            snapshot = json.loads(row["context_snapshot_json"])
+            if partial_body:
+                snapshot["partial_body"] = partial_body
             self._job_event(db, job_id, row["attempt"], phase, detail, "warning")
             cursor = db.execute(
-                f"UPDATE magic_jobs SET status=?,phase=?,detail=?,updated_at=? WHERE job_id=? AND status IN ({','.join('?' for _ in allowed)})",
-                (status, phase, detail, utc_now(), job_id, *allowed),
+                f"UPDATE magic_jobs SET status=?,phase=?,detail=?,updated_at=?,context_snapshot_json=? WHERE job_id=? AND status IN ({','.join('?' for _ in allowed)})",
+                (status, phase, detail, utc_now(), json.dumps(snapshot, ensure_ascii=False), job_id, *allowed),
             )
         return cursor.rowcount > 0
 
-    def restart_magic_job(self, job_id: str, request: dict[str, Any], provider: dict[str, Any]) -> bool:
+    def restart_magic_job(self, job_id: str, request: dict[str, Any], provider: dict[str, Any], *, inherit: bool = True) -> bool:
         with self._connect() as db:
             cursor = db.execute("""UPDATE magic_jobs SET status='running',progress=2,phase='重新准备生成',
-                detail='正在使用当前默认模型重新执行任务',error=NULL,result_json=NULL,attempt=attempt+1,
+                detail='正在准备继续任务',error=NULL,result_json=NULL,attempt=attempt+1,
+                context_snapshot_json=CASE WHEN ? THEN context_snapshot_json ELSE '{}' END,
+                stage_completed=CASE WHEN ? THEN stage_completed ELSE NULL END,
                 request_json=?,provider_json=?,updated_at=? WHERE job_id=? AND status IN ('failed','paused','cancelled')""",
-                (json.dumps(request, ensure_ascii=False), json.dumps(provider, ensure_ascii=False), utc_now(), job_id))
+                (inherit, inherit, json.dumps(request, ensure_ascii=False), json.dumps(provider, ensure_ascii=False), utc_now(), job_id))
             if cursor.rowcount:
                 row = db.execute("SELECT attempt FROM magic_jobs WHERE job_id=?", (job_id,)).fetchone()
-                self._job_event(db, job_id, row["attempt"], "重新准备生成", "正在使用当前默认模型重新执行任务")
+                self._job_event(db, job_id, row["attempt"], "重新准备生成", "正在准备继续任务")
         return cursor.rowcount > 0
 
-    def get_magic_job(self, job_id: str) -> dict[str, Any] | None:
+    _MAGIC_PUBLIC_COLUMNS = ("job_id,project_id,node_ids_json,status,progress,phase,detail,error,result_json,"
+                             "created_at,updated_at,request_json,provider_json,events_json,attempt,stage_completed")
+
+    def get_magic_job(self, job_id: str, *, include_snapshot: bool = True) -> dict[str, Any] | None:
+        columns = "*" if include_snapshot else self._MAGIC_PUBLIC_COLUMNS
         with self._connect() as db:
-            row = db.execute("SELECT * FROM magic_jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = db.execute(f"SELECT {columns} FROM magic_jobs WHERE job_id=?", (job_id,)).fetchone()
         return self._magic_job(row)
 
     def list_magic_jobs(self, project_id: str) -> list[dict[str, Any]]:
         with self._connect() as db:
-            rows = db.execute("SELECT * FROM magic_jobs WHERE project_id=? ORDER BY updated_at DESC", (project_id,)).fetchall()
+            rows = db.execute(f"SELECT {self._MAGIC_PUBLIC_COLUMNS} FROM magic_jobs WHERE project_id=? ORDER BY updated_at DESC", (project_id,)).fetchall()
         return [self._magic_job(row) for row in rows]
 
     @staticmethod
@@ -1008,6 +1029,8 @@ class WorkspaceRepository:
         job["request"] = json.loads(job.pop("request_json", "{}") or "{}")
         job["provider"] = json.loads(job.pop("provider_json", "{}") or "{}")
         job["events"] = json.loads(job.pop("events_json", "[]") or "[]")
+        if "context_snapshot_json" in job:
+            job["context_snapshot"] = json.loads(job.pop("context_snapshot_json"))
         return job
 
     def interrupt_magic_jobs(self) -> None:
@@ -1015,6 +1038,76 @@ class WorkspaceRepository:
             for row in db.execute("SELECT job_id,attempt FROM magic_jobs WHERE status='running'").fetchall():
                 self._job_event(db, row["job_id"], row["attempt"], "任务已中断", "应用重启后任务已中断，请重试", "error")
             db.execute("UPDATE magic_jobs SET status='failed',phase='任务已中断',detail='应用重启后任务已中断，请重新提交',error='应用重启后任务已中断',updated_at=? WHERE status='running'", (utc_now(),))
+
+    def create_studio_job(self, kind: str, request: dict, provider: dict, snapshot: dict) -> dict:
+        job_id = f"studio_{uuid.uuid4().hex}"
+        now = utc_now()
+        state = {
+            "kind": kind, "request": request, "provider": provider, "progress": 0,
+            "phase": "准备任务", "detail": "正在准备任务", "events": [], "created_at": now, "updated_at": now,
+            "stage_completed": snapshot.get("stage_completed"),
+        }
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO studio_jobs(job_id,status,state_json,context_snapshot_json) VALUES(?,'running',?,?)",
+                (job_id, json.dumps(state, ensure_ascii=False), json.dumps(snapshot, ensure_ascii=False)),
+            )
+        return {**state, "job_id": job_id, "attempt": 1, "status": "running", "context_snapshot": snapshot}
+
+    def get_studio_job(self, job_id: str, *, include_snapshot: bool = True) -> dict | None:
+        columns = "*" if include_snapshot else "job_id,status,attempt,state_json"
+        with self._connect() as db:
+            row = db.execute(f"SELECT {columns} FROM studio_jobs WHERE job_id=?", (job_id,)).fetchone()
+        return self._studio_job(row) if row else None
+
+    @staticmethod
+    def _studio_job(row: sqlite3.Row) -> dict:
+        return {
+            **json.loads(row["state_json"]), "job_id": row["job_id"],
+            "attempt": row["attempt"], "status": row["status"],
+            **({"context_snapshot": json.loads(row["context_snapshot_json"])} if "context_snapshot_json" in row.keys() else {}),
+        }
+
+    def update_studio_job(self, job_id: str, attempt: int, *, allowed=("running",), restart=False,
+                          partial_body: str = "", **changes) -> dict | None:
+        columns = "*" if restart or partial_body else "status,attempt,state_json"
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(f"SELECT {columns} FROM studio_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if not row or row["status"] not in allowed or row["attempt"] != attempt:
+                return None
+            state = json.loads(row["state_json"])
+            now = utc_now()
+            status = changes.pop("status", row["status"])
+            snapshot = changes.pop("context_snapshot", None)
+            if partial_body:
+                if snapshot is None:
+                    snapshot = json.loads(row["context_snapshot_json"])
+                snapshot = {**snapshot, "partial_body": partial_body}
+            if snapshot is not None:
+                state["stage_completed"] = snapshot.get("stage_completed")
+            state.update(changes, updated_at=now)
+            if changes.get("detail"):
+                state["events"].append({"at": now, "phase": state["phase"], "detail": state["detail"]})
+            attempt += int(restart)
+            snapshot_update = ",context_snapshot_json=?" if snapshot is not None else ""
+            encoded = (json.dumps(snapshot, ensure_ascii=False),) if snapshot is not None else ()
+            db.execute(
+                f"UPDATE studio_jobs SET status=?,attempt=?,state_json=?{snapshot_update} WHERE job_id=?",
+                (status, attempt, json.dumps(state, ensure_ascii=False), *encoded, job_id),
+            )
+        if restart:
+            state["context_snapshot"] = snapshot if snapshot is not None else json.loads(row["context_snapshot_json"])
+        return {**state, "job_id": job_id, "attempt": attempt, "status": status}
+
+    def interrupt_studio_jobs(self) -> None:
+        with self._connect() as db:
+            rows = db.execute("SELECT job_id,attempt FROM studio_jobs WHERE status='running'").fetchall()
+        for row in rows:
+            self.update_studio_job(
+                row["job_id"], row["attempt"], status="failed", phase="任务已中断",
+                detail="应用重启后任务已中断，可继承已保存的上下文继续。",
+            )
 
     def create_run(self, project_id: str, action: str, prompt: str, input_ids: list[str]) -> str:
         run_id = f"run_{uuid.uuid4().hex}"
@@ -1224,11 +1317,15 @@ class WorkspaceRepository:
         return bool(removed)
 
     def set_setting(self, key: str, value: Any) -> None:
+        self.set_settings({key: value})
+
+    def set_settings(self, values: dict[str, Any]) -> None:
+        now = utc_now()
         with self._connect() as db:
-            db.execute(
+            db.executemany(
                 """INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
-                (key, json.dumps(value), utc_now()),
+                ((key, json.dumps(value), now) for key, value in values.items()),
             )
 
     def get_setting(self, key: str, default: Any = None) -> Any:

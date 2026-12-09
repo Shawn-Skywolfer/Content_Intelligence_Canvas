@@ -9,6 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.analytics import router as analytics_router
 from app.api.knowledge import router as knowledge_router
 from app.api.settings import router as settings_router
+from app.api.system import router as system_router
+from app.api.studio import router as studio_router
 from app.api.workspace import router as workspace_router
 from app.config import Settings
 from app.cloud_deployment import CloudJSONResponse
@@ -27,6 +29,8 @@ app.add_middleware(
 app.include_router(knowledge_router)
 app.include_router(workspace_router)
 app.include_router(settings_router)
+app.include_router(system_router)
+app.include_router(studio_router)
 app.include_router(analytics_router)
 atexit.register(checkpoint, settings)
 

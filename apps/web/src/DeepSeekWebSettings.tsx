@@ -6,7 +6,7 @@ import { api, DeepSeekWebConfig, WebTestJob } from "./api";
 type Operation = "search" | "fetch" | "context";
 type Form = Omit<DeepSeekWebConfig, "count" | "timeout_seconds"> & { count: string; timeout_seconds: string };
 const asForm = (c: DeepSeekWebConfig): Form => ({ ...c, search_enabled: c.search_enabled ?? c.enabled, fetch_enabled: c.fetch_enabled ?? c.enabled, count: String(c.count), timeout_seconds: String(c.timeout_seconds), api_key: "", proxy_password: "" });
-const defaults: DeepSeekWebConfig = { base_url: "https://api.deepseek.com", enabled: false, search_enabled: false, fetch_enabled: false, search_syntax: "", localization: "", count: 3, need_content: true, fetch_top_k: 2, max_content_chars: 8000, timeout_seconds: 25, network_mode: "inherit", proxy_url: "", proxy_username: "" };
+const defaults: DeepSeekWebConfig = { base_url: "https://client.deepseek.com", enabled: false, search_enabled: false, fetch_enabled: false, search_syntax: "", localization: "", count: 3, need_content: true, fetch_top_k: 2, max_content_chars: 8000, timeout_seconds: 25, network_mode: "inherit", proxy_url: "", proxy_username: "" };
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 function TestResult({ job }: { job?: WebTestJob }) {
@@ -20,7 +20,7 @@ function TestResult({ job }: { job?: WebTestJob }) {
   </div>;
 }
 
-export default function DeepSeekWebSettings({ revision = 0 }: { revision?: number }) {
+export default function DeepSeekWebSettings({ revision = 0, client = api }: { revision?: number; client?: Pick<typeof api, "getDeepSeekWeb" | "getWebSearch" | "deepSeekWebTestJob" | "saveDeepSeekWeb" | "startDeepSeekWebTest"> }) {
   const [form, setForm] = useState<Form>(asForm(defaults));
   const [selection, setSelection] = useState(t("正在检测已保存的搜索服务…"));
   const [message, setMessage] = useState("");
@@ -31,8 +31,8 @@ export default function DeepSeekWebSettings({ revision = 0 }: { revision?: numbe
   const [jobs, setJobs] = useState<Partial<Record<Operation, WebTestJob>>>({});
   const running = Object.values(jobs).some((job) => job.status === "running");
   const pollKey = Object.entries(jobs).filter(([, job]) => job.status === "running").map(([op, job]) => `${op}:${job.job_id}`).join("|");
-  useEffect(() => { let active = true; api.getDeepSeekWeb().then((value) => { if (active) setForm(asForm(value)); }).catch((e) => { if (active) setMessage(t("加载失败：{0}", errorText(e))); }).finally(() => { if (active) setLoading(false); }); return () => { active = false; }; }, []);
-  useEffect(() => { let active = true; api.getWebSearch().then((value) => { if (active) setSelection(value.message); }).catch((e) => { if (active) setSelection(t("检测失败：{0}", errorText(e))); }); return () => { active = false; }; }, [revision]);
+  useEffect(() => { let active = true; client.getDeepSeekWeb().then((value) => { if (active) setForm(asForm(value)); }).catch((e) => { if (active) setMessage(t("加载失败：{0}", errorText(e))); }).finally(() => { if (active) setLoading(false); }); return () => { active = false; }; }, []);
+  useEffect(() => { let active = true; client.getWebSearch().then((value) => { if (active) setSelection(value.message); }).catch((e) => { if (active) setSelection(t("检测失败：{0}", errorText(e))); }); return () => { active = false; }; }, [revision]);
   useEffect(() => {
     if (!pollKey) return;
     let active = true;
@@ -40,7 +40,7 @@ export default function DeepSeekWebSettings({ revision = 0 }: { revision?: numbe
     const poll = async () => {
       await Promise.all(pollKey.split("|").map(async (entry) => {
         const [op, id] = entry.split(":") as [Operation, string];
-        try { const latest = await api.deepSeekWebTestJob(id); if (active) setJobs((previous) => ({ ...previous, [op]: latest })); }
+        try { const latest = await client.deepSeekWebTestJob(id); if (active) setJobs((previous) => ({ ...previous, [op]: latest })); }
         catch (e) { if (active) setJobs((previous) => ({ ...previous, [op]: { ...previous[op]!, status: "failed", phase: t("读取测试进度失败"), error: errorText(e) } })); }
       }));
       if (active) timer = setTimeout(() => void poll(), 700);
@@ -52,10 +52,10 @@ export default function DeepSeekWebSettings({ revision = 0 }: { revision?: numbe
     setSaving(true); setMessage(t("正在保存网页工具设置…"));
     try {
       if (!form.count.trim() || !form.timeout_seconds.trim()) throw new Error(t("请填写搜索条数与超时秒数"));
-      const saved = await api.saveDeepSeekWeb({ ...form, enabled: !!(form.search_enabled || form.fetch_enabled), count: Number(form.count), timeout_seconds: Number(form.timeout_seconds) });
-      setForm(asForm(saved)); setSelection((await api.getWebSearch()).message); setMessage(t("网页工具配置已保存。"));
+      const saved = await client.saveDeepSeekWeb({ ...form, enabled: !!(form.search_enabled || form.fetch_enabled), count: Number(form.count), timeout_seconds: Number(form.timeout_seconds) });
+      setForm(asForm(saved)); setSelection((await client.getWebSearch()).message); setMessage(t("网页工具配置已保存。"));
       if (operation) {
-        const started = await api.startDeepSeekWebTest(operation, query, url);
+        const started = await client.startDeepSeekWebTest(operation, query, url);
         setJobs((previous) => ({ ...previous, [operation]: started })); setMessage("");
       }
     } catch (e) { setMessage(t("操作失败：{0}", errorText(e))); }

@@ -5,6 +5,7 @@ import Markdown from "./MarkdownContent";
 import WikiEvidence from "./WikiEvidence";
 import CanvasToolbar from "./CanvasToolbar";
 import { boundWikiIds, WikiBindingFields, wikiLabel } from "./WikiBinding";
+import { ModelWait, ResumeWithModel, TaskModelPicker, useTaskModels } from "./TaskModel";
 
 import {
   applyNodeChanges, Background, Connection, ConnectionMode, Controls, Edge, EdgeChange, Handle,
@@ -14,6 +15,14 @@ import "@xyflow/react/dist/style.css";
 import { api, CanvasData, CanvasEdge, CanvasNode, ContentFormat, MagicJob, Project, Source, WikiBinding, downloadUrl } from "./api";
 
 const WEB_SEARCH_TYPES = new Set(["insight", "challenge", "creative_pattern", "note"]);
+
+function modelActivity(job: MagicJob) {
+  const current = (job.events ?? []).filter((event) => event.attempt === (job.attempt ?? 1)).reverse();
+  const switched = current.find((event) => event.metrics?.stage === "provider_failover");
+  const latest = current.find((event) => typeof event.metrics?.call_id === "string");
+  const waiting = latest && ["connecting", "waiting", "reasoning", "output"].includes(String(latest.metrics?.stage));
+  return { notice: switched?.detail, wait: waiting ? Number(latest?.metrics?.elapsed_seconds ?? 0) : 0 };
+}
 
 const NODE_LABELS: Record<string, string> = labels({
   idea: "想法", brief: "简报", note: "笔记", knowledge: "知识", fact: "事实",
@@ -297,6 +306,8 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   const [busy, setBusy] = useState(false);
   const deletedJobIdsRef = useRef(new Set<string>());
   const [magicJobs, setMagicJobs] = useState<MagicJob[]>([]);
+  const [modelId, setModelId] = useState("");
+  const models = useTaskModels(magicJobs.map((job) => `${job.status}:${job.provider?.id}`).join("|"));
   const [taskDetailId, setTaskDetailId] = useState("");
   const [taskFilter, setTaskFilter] = useState("all");
   const [tasksCollapsed, setTasksCollapsed] = useState(() => { try { return localStorage.getItem("cic.canvas.tasks.collapsed") === "true"; } catch { return false; } });
@@ -304,7 +315,7 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [taskMessage, setTaskMessage] = useState("");
   const [taskOperations, setTaskOperations] = useState<string[]>([]);
-  const [defaultModel, setDefaultModel] = useState<{ name?: string; model_name: string | null; network_mode?: string } | null>(null);
+  const defaultModel = models.find((model) => model.is_default);
   const mountedRef = useRef(false);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const completedJobsRef = useRef(new Set<string>());
@@ -343,7 +354,6 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     const projectId = project.id;
     const poll = async () => {
       try {
-        api.activeProvider().then((value) => { if (active) setDefaultModel(value); }).catch(() => {});
         const jobs = await api.listMagicJobs(projectId);
         if (!active) return;
         setMagicJobs(jobs.filter((job) => !deletedJobIdsRef.current.has(job.job_id)));
@@ -811,8 +821,9 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     setSubmittingMagic(true);
     try {
       if (beforeGenerate) await beforeGenerate(); else await api.saveCanvas(activeProject.id, boardRef.current!);
-      const job = await api.startMagic(activeProject.id, inputs, magicType === "output" && !magic.trim() ? t("结合节点内容生成草稿") : magic,
-        magicType, magicNegativePrompt, WEB_SEARCH_TYPES.has(magicType) && webSearch, contentFormat, contentFormat === "video_script" ? Number(contentDuration) : 90, upstreamDepth);
+      const values = [activeProject.id, inputs, magicType === "output" && !magic.trim() ? t("结合节点内容生成草稿") : magic,
+        magicType, magicNegativePrompt, WEB_SEARCH_TYPES.has(magicType) && webSearch, contentFormat, contentFormat === "video_script" ? Number(contentDuration) : 90, upstreamDepth] as const;
+      const job = await (modelId ? api.startMagic(...values, modelId) : api.startMagic(...values));
       setMagicJobs((current) => [job, ...current.filter((item) => item.job_id !== job.job_id)]);
       await onRefresh(true);
       setStatus(t("已启动生成任务：{0}", job.job_id));
@@ -827,9 +838,13 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     }
     setTaskOperations((current) => [...current, jobId]);
     try {
+      if (action === "resume" && values?.provider_id && original?.status === "running") {
+        const paused = await api.pauseMagicJob(jobId);
+        setMagicJobs((current) => current.map((item) => item.job_id === jobId ? paused : item));
+      }
       const updated = action === "pause" ? await api.pauseMagicJob(jobId) : action === "cancel" ? await api.cancelMagicJob(jobId) : await api.resumeMagicJob(jobId, values);
       setMagicJobs((current) => current.map((item) => item.job_id === jobId ? updated : item));
-      const message = action === "pause" ? t("任务已暂停，继续时会重新执行模型调用") : action === "cancel" ? t("任务已取消") : t("任务已重新启动，使用当前默认模型");
+      const message = action === "pause" ? t("任务已暂停，继续时会重新执行模型调用") : action === "cancel" ? t("任务已取消") : t("任务已重新启动，正在继承已有上下文");
       setTaskMessage(message); setStatus(message);
     } catch (error) { const message = t("任务操作失败：{0}", errorText(error)); setTaskMessage(message); setStatus(message); }
     finally { setTaskOperations((current) => current.filter((id) => id !== jobId)); }
@@ -945,11 +960,15 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
           <div className="context-count">{inheritedIds.length ? t("当前选中的层级将继承 {0} 个上游节点。", inheritedIds.length) : t("当前层级没有可继承的上游节点。")} <InfoTip>{t("将回读这些节点引用的完整 Wiki 词条。内容简报始终作为默认创作约束；如需例外，请在本次要求中明确说明。原节点保留，结果进入新的下游节点。")}</InfoTip></div>
           {!!primary && Array.isArray(primary.metadata.ai_prompt_history) && <details className="evidence-panel"><summary>{t("此节点提交过的 AI Prompt")}</summary>{(primary.metadata.ai_prompt_history as Array<Record<string, unknown>>).map((item, index) => <div key={index}><strong>{NODE_LABELS[String(item.output_type)] || String(item.output_type || "")} · {String(item.at || "")}</strong><p style={{ whiteSpace: "pre-wrap" }}>{String(item.instruction || "")}</p>{Boolean(item.negative_prompt) && <p>{t("负向 Prompt：")}{String(item.negative_prompt)}</p>}</div>)}</details>}
           <label>{t("新节点类型")}<select value={magicType} onChange={(event) => updateDraft({ type: event.target.value })}><option value="insight">{t("洞察")}</option><option value="challenge">{t("质疑")}</option><option value="creative_pattern">{t("创意模式")}</option><option value="note">{t("笔记")}</option><option value="output">{t("内容输出")}</option></select></label>
+          <TaskModelPicker models={models} value={modelId} onChange={setModelId} disabled={submittingMagic} />
           {WEB_SEARCH_TYPES.has(magicType) && <label className="check"><input type="checkbox" checked={webSearch} onChange={(event) => updateDraft({ web: event.target.checked })} />{t("检索网络资料（自动选择：优先 DeepSeek，其次搜索 MCP，并与 Wiki 资料综合）")}</label>}
           {magicType === "output" && <><label>{t("内容输出形态")}<select value={contentFormat} onChange={(event) => updateDraft({ format: event.target.value })}>{contentFormats.map((format) => <option key={format.id} value={format.id}>{t(format.name)}</option>)}</select></label>{contentFormat === "video_script" && <label>{t("目标时长（秒）")}<input type="number" min="15" max="600" value={contentDuration} step="1" onChange={(event) => updateDraft({ duration: event.target.value.replace(/^0+(?=\d)/, "") })} /></label>}<InfoTip>{t("默认 Prompt 在“设置 → 内容输出形态与 Prompt”中配置，此处填写本次加工要求。")}</InfoTip></>}
           <label>{magicType === "output" ? t("正向 Prompt（要做的事情）") : t("处理要求")}<textarea value={magic} onChange={(event) => updateDraft({ magic: event.target.value })} placeholder={t("例如：结合上游证据补充案例，调整为更有节奏的表达，并保留事实边界。")} /></label>
           {magicType === "output" && <label>{t("负向 Prompt（不要做的事情）")}<textarea value={magicNegativePrompt} onChange={(event) => updateDraft({ negative: event.target.value })} placeholder={t("例如：不要编造案例；不要使用夸张标题；不要忽略证据不足的部分。")} /></label>}
-          {magicJobs.filter((job) => job.status === "running" && job.node_ids.some((id) => selectedIds.includes(id))).map((job) => <div className="ai-progress" role="status" key={job.job_id}><span className="ai-progress-spinner" />{uiMessage(job.phase)} · {job.progress}% · {uiMessage(job.detail)}</div>)}
+          {magicJobs.filter((job) => job.status === "running" && job.node_ids.some((id) => selectedIds.includes(id))).map((job) => <div key={job.job_id}>
+            <div className="ai-progress" role="status"><span className="ai-progress-spinner" />{uiMessage(job.phase)} · {job.progress}% · {uiMessage(job.detail)}</div>
+            <ModelWait seconds={modelActivity(job).wait} canPause />
+          </div>)}
           <button className="primary ai-run" disabled={submittingMagic || (magicType === "output" ? !contentFormat : !magic.trim()) || magicJobs.some((job) => job.status === "running" && job.node_ids.length === selectedIds.length && job.node_ids.every((id) => selectedIds.includes(id)))} onClick={runMagic}>{submittingMagic ? t("正在提交…") : magicType === "output" ? t("生成内容输出节点") : t("AI 加工并生成下游节点")}</button>
         </section>}
       </aside>
@@ -957,7 +976,7 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     <section className={`canvas-task-monitor${tasksCollapsed ? " collapsed" : ""}`} aria-label={t("AI 任务状态")}>
       <div className="task-manager-heading"><strong>{t("AI 任务监测 · 正在生成")} {magicJobs.filter((job) => job.status === "running").length}  {t("个任务")}</strong><span>{t("暂停")} {magicJobs.filter((job) => job.status === "paused").length}  {t("· 失败")} {magicJobs.filter((job) => job.status === "failed").length}  {t("· 共")} {magicJobs.length}  {t("项")}</span><button type="button" className="task-monitor-toggle" aria-expanded={!tasksCollapsed} aria-controls="canvas-task-details" onClick={() => setTasksCollapsed((value) => !value)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d={tasksCollapsed ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} /></svg>{tasksCollapsed ? t("展开任务监测") : t("折叠任务监测")}</button></div>
       {!tasksCollapsed && <div id="canvas-task-details">
-      <p className="task-default-model">{t("后续任务默认模型：")}{defaultModel ? `${defaultModel.name || t("未配置")} · ${defaultModel.model_name || t("无模型")} · ${NETWORK_LABELS[defaultModel.network_mode || ""] || t("自动")}` : t("正在读取")}</p>
+      {defaultModel && <p className="task-default-model">{t("后续任务默认模型：")}{defaultModel.display_name}</p>}
       <div className="task-manager-toolbar"><label>{t("任务状态")}<select value={taskFilter} onChange={(event) => setTaskFilter(event.target.value)}><option value="all">{t("全部任务")}</option>{Object.entries(TASK_STATUS).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label><span>{t("已选")} {selectedTaskIds.length}  {t("项")}</span><button className="secondary" onClick={() => void batchTaskAction("pause")}>{t("暂停选中")}</button><button className="secondary" onClick={() => void batchTaskAction("resume")}>{t("继续 / 重试选中")}</button><button className="secondary danger" onClick={() => void batchTaskAction("cancel")}>{t("取消选中")}</button><button className="secondary danger" onClick={() => void batchTaskAction("delete")}>{t("删除已停止的选中任务")}</button></div>
       {taskMessage && <p className="task-manager-message" role="status">{uiMessage(taskMessage)}</p>}
       <div className="canvas-task-list">{magicJobs.filter((job) => taskFilter === "all" || job.status === taskFilter).map((job) => <article className={`canvas-task ${job.status}`} key={job.job_id}>
@@ -967,6 +986,11 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
         <TaskTelemetry metrics={[...(job.events || [])].reverse().find((event) => event.attempt === (job.attempt || 1) && event.metrics && Object.keys(event.metrics).length)?.metrics} />
         <small>{job.provider?.name || t("旧版未记录模型")} · {job.provider?.model_name || ""} · {NETWORK_LABELS[job.provider?.network_mode || ""] || ""}</small>
         {job.error && <small className="task-error">{uiMessage(job.error)}</small>}
+        {modelActivity(job).notice && modelActivity(job).notice !== job.detail && <p>{modelActivity(job).notice}</p>}
+        {job.status === "running" && <ModelWait seconds={modelActivity(job).wait} canPause />}
+        {(["failed", "paused"].includes(job.status) || (job.status === "running" && modelActivity(job).notice)) &&
+          <ResumeWithModel models={models} current={job.provider?.id} pending={taskOperations.includes(job.job_id)}
+            onResume={(id) => void taskAction(job.job_id, "resume", { provider_id: id })} />}
         <div className="task-row-actions">{taskControls(job)}</div>
         <div className="canvas-task-track"><i style={{ width: `${job.progress}%` }} /></div>
       </article>)}</div>

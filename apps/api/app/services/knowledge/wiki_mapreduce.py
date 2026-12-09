@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from itertools import zip_longest
 from typing import Any
 
-from app.services.ai.cancellation import check_cancelled, current_token
+from app.services.ai.cancellation import check_cancelled, checkpoint_context, context_snapshot, current_token
 from app.services.ai.context_budget import active_context_window, estimate_tokens, json_tokens, partition_prefix
 from app.services.ai.gateway import completion_scope
 
@@ -87,16 +88,36 @@ def prepare_wiki_evidence(
             raise ValueError("Wiki 提炼遗漏了原文分片，请重试")
         return extracted
 
+    saved_batches = dict(context_snapshot().get("wiki_map_batches", {}))
+    pending = []
     mapped = {}
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wiki-map") as executor:
-        futures = [executor.submit(copy_context().run, extract, batch) for batch in batches]
-        try:
+    for batch in batches:
+        key = sha256(json.dumps([focus, batch], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        if key in saved_batches:
+            mapped.update({int(part_id): facts for part_id, facts in saved_batches[key].items()})
+        else:
+            pending.append((key, batch))
+    if pending:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wiki-map") as executor:
+            futures = {executor.submit(copy_context().run, extract, batch): key for key, batch in pending}
+            failure = None
             for future in as_completed(futures):
                 check_cancelled()
-                mapped.update(future.result())
-        finally:
-            for future in futures:
-                future.cancel()
+                if future.cancelled():
+                    continue
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    if failure is None:
+                        failure = exc
+                        for other in futures:
+                            other.cancel()
+                else:
+                    mapped.update(result)
+                    saved_batches[futures[future]] = result
+                    checkpoint_context(wiki_map_batches=saved_batches)
+            if failure is not None:
+                raise failure
 
     by_doc = [[] for _ in documents]
     for batch in batches:

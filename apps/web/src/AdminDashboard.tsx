@@ -5,16 +5,17 @@ import {
 } from "./api";
 import { getLocale, t, uiMessage, useLocale, type Locale } from "./i18n";
 import AdminKnowledge from "./AdminKnowledge";
+import AdminSystem from "./AdminSystem";
 
 const TOKEN_KEY = "cic.analytics.admin_token";
 const PAGE_SIZE = 25;
 const languages = { "zh-CN": "简体中文", en: "English" };
 const triggers: Record<string, string> = { button_click: "按钮点击", day_rollover_visible: "跨天活跃留存" };
-const views: Record<string, string> = { home: "项目", research: "快速研究", canvas: "内容白板", content: "内容资产", settings: "设置" };
+const views: Record<string, string> = { home: "项目", research: "快速研究", canvas: "内容白板", content: "内容资产", compose: "内容撰写", review: "内容审核", settings: "设置" };
 const clients: Record<string, string> = { cloud: "云端", server: "服务器", desktop: "桌面端", web: "网页端" };
 const actions: Record<string, string> = {
   day_rollover: "跨天活跃留存", nav_home: "项目", nav_research: "快速研究", nav_canvas: "内容白板",
-  nav_content: "内容资产", nav_settings: "设置", create_project: "创建项目并开始探索", open_project: "打开项目",
+  nav_content: "内容资产", nav_compose: "内容撰写", nav_review: "内容审核", nav_settings: "设置", create_project: "创建项目并开始探索", open_project: "打开项目",
   start_research: "开始快速研究", toggle_asset: "查看内容资产", open_task: "查看详情",
   select_model: "选择模型", add_available_model: "将当前模型加入可调用列表", remove_available_model: "移除",
 };
@@ -42,7 +43,7 @@ export default function AdminDashboard({ onLocaleChange, onReturn }: { onLocaleC
   const [days, setDays] = useState(30);
   const [revision, setRevision] = useState(0);
   const [passwordOpen, setPasswordOpen] = useState(false);
-  const [tab, setTab] = useState<"usage" | "knowledge">("usage");
+  const [tab, setTab] = useState<"usage" | "knowledge" | "system">("usage");
 
   function authenticate(next: string, status = "") {
     setToken(next);
@@ -94,14 +95,15 @@ export default function AdminDashboard({ onLocaleChange, onReturn }: { onLocaleC
     <main className="admin-main">
       {token ? <>
         <nav className="settings-tabs admin-tabs" role="tablist" aria-label={t("后台功能")}>
-          {([["usage", "使用统计"], ["knowledge", "知识库管理"]] as const).map(([id, label]) =>
+          {([["usage", "使用统计"], ["knowledge", "知识库管理"], ["system", "模型与系统托管"]] as const).map(([id, label]) =>
             <button key={id} id={`admin-tab-${id}`} role="tab" aria-controls="admin-panel" aria-selected={tab === id}
               className={tab === id ? "active" : ""} onClick={() => setTab(id)}>{t(label)}</button>)}
         </nav>
         <div id="admin-panel" role="tabpanel" aria-labelledby={`admin-tab-${tab}`}>
           {tab === "usage" ? <AdminContent key={token} token={token} days={days} revision={revision} passwordOpen={passwordOpen}
             onOpenPassword={() => setPasswordOpen(true)} onAuthenticate={authenticate} />
-            : <AdminKnowledge key={token} token={token} revision={revision} onExpired={() => authenticate("", "登录已过期，请重新登录")} />}
+            : tab === "knowledge" ? <AdminKnowledge key={token} token={token} revision={revision} onExpired={() => authenticate("", "登录已过期，请重新登录")} />
+            : <AdminSystem key={token} token={token} revision={revision} onExpired={() => authenticate("", "登录已过期，请重新登录")} />}
         </div>
       </>
         : <section className="card admin-card admin-login">

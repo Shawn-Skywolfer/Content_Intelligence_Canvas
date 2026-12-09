@@ -3,21 +3,21 @@ import { uiMessage, t } from "./i18n";
 import { useEffect, useState } from "react";
 import { api, GlobalNetworkConfig } from "./api";
 
-export default function GlobalNetworkSettings() {
+export default function GlobalNetworkSettings({ client = api }: { client?: Pick<typeof api, "getGlobalNetwork" | "saveGlobalNetwork" | "testGlobalNetwork"> }) {
   const [form, setForm] = useState<GlobalNetworkConfig>({ network_mode: "auto", proxy_url: "", proxy_username: "", proxy_password: "" });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  useEffect(() => { let active = true; api.getGlobalNetwork().then((value) => { if (active) setForm({ ...value, proxy_password: "" }); }).catch((error) => { if (active) setMessage(String(error)); }).finally(() => { if (active) setLoading(false); }); return () => { active = false; }; }, []);
+  useEffect(() => { let active = true; client.getGlobalNetwork().then((value) => { if (active) setForm({ ...value, proxy_password: "" }); }).catch((error) => { if (active) setMessage(String(error)); }).finally(() => { if (active) setLoading(false); }); return () => { active = false; }; }, []);
   async function save(test = false) {
     setBusy(true); setMessage(t("正在保存全局网络设置…"));
     try {
-      const saved = await api.saveGlobalNetwork(form);
+      const saved = await client.saveGlobalNetwork(form);
       setForm({ ...saved, proxy_password: "", clear_proxy_password: false });
       setMessage(t("全局网络设置已保存。选择继承的模型、MCP 和网页工具将在下次请求时使用此配置。"));
       if (test) {
         setMessage(t("正在检测网络可达性，单次请求超时 8 秒…"));
-        const result = await api.testGlobalNetwork();
+        const result = await client.testGlobalNetwork();
         setMessage(`${result.reachable ? t("收到响应") : t("连接失败")} · ${result.http_status == null ? t("未收到 HTTP 响应") : `HTTP ${result.http_status}`} · ${result.route || t("所选网络")} · ${result.latency_ms} ms。${result.message}`);
       }
     } catch (error) { setMessage(t("操作失败：{0}", error instanceof Error ? error.message : String(error))); }

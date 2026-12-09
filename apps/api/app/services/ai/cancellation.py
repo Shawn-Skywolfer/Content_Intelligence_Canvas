@@ -22,6 +22,8 @@ class CancellationToken:
         self.completed_draft = ""
         self.failure: str | None = None
         self.partial_output = ""
+        self.context_snapshot: dict[str, Any] = {}
+        self.on_context: Any = None
 
     def check(self) -> None:
         if self.failure:
@@ -81,3 +83,17 @@ def checkpoint_draft(body: str) -> None:
         token.completed_draft = body
         if token.on_draft:
             token.on_draft(body)
+
+
+def context_snapshot() -> dict[str, Any]:
+    token = current_token()
+    return token.context_snapshot if token else {}
+
+
+def checkpoint_context(**updates: Any) -> None:
+    token = current_token()
+    if token:
+        token.check()
+        token.context_snapshot.update(updates)
+        if token.on_context:
+            token.on_context(token.context_snapshot)

@@ -27,6 +27,29 @@ export type Source = {
   parsed_model?: string; last_parsed_at?: string;
 };
 export type KnowledgePolicy = { admin_managed_knowledge: boolean; server_mode: boolean };
+export type SystemPolicy = KnowledgePolicy & { admin_managed_settings: boolean; auto_failover: boolean };
+export type ModelHealth = {
+  health_status: "healthy" | "degraded" | "cooldown"; consecutive_failures: number;
+  cooldown_remaining_seconds: number; last_error_summary: string | null;
+};
+export type AvailableModel = ModelHealth & {
+  id: string; display_name: string; model_name: string; is_default: boolean; is_external: boolean;
+  context_window: number; reasoning_mode: string; description: string; priority: number;
+};
+export type StudioCitation = { index: number; source_id: string; chunk_id: string; path: string; title: string; quote: string; lines: number[] };
+export type StudioDraft = { title: string; content: string; citations: StudioCitation[] };
+export type StudioReview = {
+  verdict: "passed" | "needs_revision" | "high_risk"; summary: string;
+  findings: { severity: "high" | "medium" | "low"; category: string; original_excerpt: string; issue: string;
+    wiki_basis: (Omit<StudioCitation, "index" | "quote"> & { excerpt: string })[]; suggestion: string }[];
+};
+export type StudioJob = {
+  job_id: string; kind: "compose" | "review" | "revise";
+  status: "running" | "completed" | "failed" | "paused" | "cancelled";
+  phase: string; detail: string; progress: number; wait_seconds?: number;
+  error?: string; failover_notice?: string; provider?: { id: string; name: string };
+  result?: StudioDraft | StudioReview;
+};
 export type AdminSource = Source & { refresh_job: RefreshJob | null };
 export type WikiBinding = { default_source_id?: string | null; source_ids?: string[] };
 export type RefreshJob = {
@@ -85,8 +108,9 @@ export type SearchOptions = {
   wikilink_weight: number; max_per_document: number;
 };
 export type ResearchJob = {
-  job_id: string; project_id: string; status: "running" | "completed" | "failed";
+  job_id: string; project_id: string; status: "running" | "completed" | "failed" | "paused";
   progress: number; phase: string; detail: string; error?: string;
+  wait_seconds?: number; failover_notice?: string; provider?: { id?: string; name?: string };
   result?: { nodes: CanvasNode[]; run_id: string; used_llm: boolean; message: string };
 };
 export type ResearchRun = {
@@ -218,7 +242,75 @@ async function adminDownload(path: string, token: string) {
   return response.blob();
 }
 
+
+export function settingsApi(token?: string) {
+  function send<T>(path: string, init?: RequestInit) {
+    return request<T>(token ? `/api/admin${path}` : `/api${path}`, {
+      ...init, ...(token ? { headers: adminHeaders(token) } : {}),
+    });
+  }
+  return {
+    getGlobalNetwork: () => send<GlobalNetworkConfig>("/settings/network"),
+    saveGlobalNetwork: (config: GlobalNetworkConfig) => send<GlobalNetworkConfig>("/settings/network", { method: "PUT", body: JSON.stringify(config) }),
+    testGlobalNetwork: () => send<{ http_status: number | null; reachable: boolean; route?: string; latency_ms: number; message: string }>("/settings/network/test", { method: "POST" }),
+    listContentFormats: () => send<ContentFormat[]>("/content-formats"),
+    saveContentFormats: (formats: ContentFormat[]) => send<ContentFormat[]>("/content-formats", {
+      method: "PUT", body: JSON.stringify({ formats }),
+    }),
+    listProviders: () => send<Provider[]>("/providers"),
+    activeProvider: () => send<{ provider_id: string | null; model_name: string | null; name?: string; network_mode?: string }>("/providers/active"),
+    activateProvider: (id: string) => send<{ provider_id: string; model_name: string }>(`/providers/${id}/activate`, { method: "POST" }),
+    saveProvider: (provider: Record<string, unknown>) => send<Provider>("/providers", {
+      method: "POST", body: JSON.stringify(provider),
+    }),
+    testProvider: (providerId: string) => send<Record<string, unknown>>(`/providers/${providerId}/test`, { method: "POST" }),
+    startProviderTest: (providerId: string) => send<ProviderTestJob>(`/providers/${providerId}/test/start`, { method: "POST" }),
+    providerTestJob: (jobId: string) => send<ProviderTestJob>(`/providers/test/jobs/${jobId}`),
+    deleteProvider: (providerId: string) => send<void>(`/providers/${providerId}`, { method: "DELETE" }),
+    queryProviderQuota: (providerId: string) => send<{ value: string | number; unit: string; route: string }>(`/providers/${providerId}/quota`),
+    exportSettings: () => send<Record<string, unknown>>("/settings/export"),
+    importSettings: (backup: Record<string, unknown>) => send<{ message: string; missing_paths: string[] }>("/settings/import", { method: "POST", body: JSON.stringify(backup) }),
+    discoverModels: (values: { provider_id?: string; base_url: string; api_key?: string | null; timeout_seconds: number; network_mode: string; proxy_url?: string | null; proxy_username?: string | null; proxy_password?: string | null }) =>
+      send<{ models: string[]; count: number; latency_ms: number; message: string }>("/providers/discover-models", {
+        method: "POST", body: JSON.stringify(values),
+      }),
+    getSecurity: () => send<{ protect_internal_data: boolean }>("/settings/security"),
+    getWebSearch: () => send<{ provider: "mcp" | "deepseek" | null; message: string; deepseek_ready: boolean; mcp_ready: boolean }>("/settings/web-search"),
+    getDeepSeekWeb: () => send<DeepSeekWebConfig>("/settings/deepseek-web"),
+    saveDeepSeekWeb: (config: DeepSeekWebConfig) => send<DeepSeekWebConfig>("/settings/deepseek-web", { method: "PUT", body: JSON.stringify(config) }),
+    startDeepSeekWebTest: (operation: "search" | "fetch" | "both" | "context", query: string, url: string) => send<WebTestJob>("/settings/deepseek-web/test/start", { method: "POST", body: JSON.stringify({ operation, query, url }) }),
+    deepSeekWebTestJob: (jobId: string) => send<WebTestJob>(`/settings/deepseek-web/test/jobs/${jobId}`),
+    getMcpSearch: () => send<McpSearchConfig>("/settings/mcp-search"),
+    saveMcpSearch: (config: McpSearchConfig) => send<McpSearchConfig>("/settings/mcp-search", { method: "PUT", body: JSON.stringify(config) }),
+    testMcpSearch: () => send<{ tools: string[]; message: string; latency_ms: number; endpoint: string; search_tool: string; search_tool_available: boolean; network_mode: string }>("/settings/mcp-search/test", { method: "POST" }),
+    saveSecurity: (protect_internal_data: boolean) => send<{ protect_internal_data: boolean }>("/settings/security", {
+      method: "PUT", body: JSON.stringify({ protect_internal_data }),
+    }),
+    systemPolicy: () => send<SystemPolicy>("/settings/system-policy"),
+    saveSystemPolicy: (policy: Pick<SystemPolicy, "admin_managed_settings" | "auto_failover">) =>
+      send<SystemPolicy>("/settings/system-policy", { method: "PUT", body: JSON.stringify(policy) }),
+    providerHealth: () => send<Record<string, ModelHealth>>("/providers/health"),
+    resetProviderHealth: (id: string) => send<ModelHealth>(`/providers/${id}/health/reset`, { method: "POST" }),
+  };
+}
+
 export const api = {
+  ...settingsApi(),
+  health: () => request<{ status: string; phase: string }>("/api/health"),
+  systemPolicy: () => request<SystemPolicy>("/api/system/policy"),
+  availableModels: () => request<AvailableModel[]>("/api/providers/available"),
+  startStudio: (kind: "compose" | "review", values: Record<string, unknown>) =>
+    request<StudioJob>(`/api/studio/${kind}/start`, { method: "POST", body: JSON.stringify(values) }),
+  studioJob: (id: string) => request<StudioJob>(`/api/studio/jobs/${id}`),
+  studioAction: (id: string, action: "pause" | "cancel" | "resume" | "revise", provider_id?: string) =>
+    request<StudioJob>(`/api/studio/jobs/${id}/${action}`, { method: "POST", body: JSON.stringify({ provider_id }) }),
+  extractStudioFile: (file: File) => request<{ filename: string; content: string }>(
+    `/api/studio/review/extract-file?filename=${encodeURIComponent(file.name)}`,
+    { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } },
+  ),
+  saveStudioToProject: (id: string, project_id: string) => request<CanvasNode>(
+    `/api/studio/compose/${id}/save-to-project`, { method: "POST", body: JSON.stringify({ project_id }) },
+  ),
   usageSummary: () => request<UsageSummary>("/api/usage/summary"),
   adminLogin: (username: string, password: string) =>
     request<{ token: string }>(`${ADMIN_API}/login`, { method: "POST", body: JSON.stringify({ username, password }) }),
@@ -242,10 +334,6 @@ export const api = {
   adminImportBackup: (token: string, payload: unknown, applyBase: boolean) =>
     adminRequest<{ ok: boolean }>(`/import/backup.json?apply_base=${applyBase ? "1" : "0"}`, token, "POST", payload),
   wikiOriginal: (ref: Evidence) => request<WikiOriginal>("/api/knowledge/original", { method: "POST", body: JSON.stringify({ chunk_id: ref.chunk_id || "", source_id: ref.source_id || null, path: ref.path || "" }) }),
-  getGlobalNetwork: () => request<GlobalNetworkConfig>("/api/settings/network"),
-  saveGlobalNetwork: (config: GlobalNetworkConfig) => request<GlobalNetworkConfig>("/api/settings/network", { method: "PUT", body: JSON.stringify(config) }),
-  testGlobalNetwork: () => request<{ http_status: number | null; reachable: boolean; route?: string; latency_ms: number; message: string }>("/api/settings/network/test", { method: "POST" }),
-  health: () => request<{ status: string; phase: string }>("/api/health"),
   knowledgePolicy: () => request<KnowledgePolicy>("/api/knowledge/policy"),
   adminKnowledgeSources: (token: string) => request<AdminSource[]>("/api/admin/knowledge-sources", { headers: adminHeaders(token) }),
   adminKnowledgeSettings: (token: string, managed: boolean) => request<KnowledgePolicy>("/api/admin/knowledge-settings", {
@@ -311,11 +399,15 @@ export const api = {
     request<{ nodes: CanvasNode[]; run_id: string; used_llm: boolean; message: string }>(`/api/projects/${projectId}/research/quick`, {
       method: "POST", body: JSON.stringify({ source_id: sourceId, query, finding_count: findingCount, use_llm: useLlm }),
     }),
-  startQuickResearch: (projectId: string, sourceId: string | undefined, query: string, findingCount: number, useLlm: boolean) =>
+  startQuickResearch: (projectId: string, sourceId: string | undefined, query: string, findingCount: number, useLlm: boolean, provider_id?: string) =>
     request<ResearchJob>(`/api/projects/${projectId}/research/quick/start`, {
-      method: "POST", body: JSON.stringify({ source_id: sourceId, query, finding_count: findingCount, use_llm: useLlm }),
+      method: "POST", body: JSON.stringify({ source_id: sourceId, query, finding_count: findingCount, use_llm: useLlm, provider_id }),
     }),
   researchJob: (jobId: string) => request<ResearchJob>(`/api/research/jobs/${jobId}`),
+  pauseResearchJob: (id: string) => request<ResearchJob>(`/api/research/jobs/${id}/pause`, { method: "POST" }),
+  resumeResearchJob: (id: string, provider_id: string) => request<ResearchJob>(
+    `/api/research/jobs/${id}/resume`, { method: "POST", body: JSON.stringify({ provider_id }) },
+  ),
   listRuns: (projectId: string) => request<ResearchRun[]>(`/api/projects/${projectId}/runs`),
   deleteResearchRun: (projectId: string, runId: string) =>
     request<void>(`/api/projects/${projectId}/research/runs/${runId}`, { method: "DELETE" }),
@@ -323,9 +415,9 @@ export const api = {
     request<{ nodes: CanvasNode[]; run_id: string; used_llm: boolean; message: string }>(`/api/projects/${projectId}/magic`, {
       method: "POST", body: JSON.stringify({ node_ids: nodeIds, instruction, output_type: outputType, negative_prompt: negativePrompt }),
     }),
-  startMagic: (projectId: string, nodeIds: string[], instruction: string, outputType: string, negativePrompt: string, webSearch: boolean, format: string, durationSeconds: number, upstreamDepth = 6) =>
+  startMagic: (projectId: string, nodeIds: string[], instruction: string, outputType: string, negativePrompt: string, webSearch: boolean, format: string, durationSeconds: number, upstreamDepth = 6, provider_id?: string) =>
     request<MagicJob>(`/api/projects/${projectId}/magic/start`, {
-      method: "POST", body: JSON.stringify({ node_ids: nodeIds, instruction, output_type: outputType, negative_prompt: negativePrompt, web_search: webSearch, format, duration_seconds: durationSeconds, upstream_depth: upstreamDepth }),
+      method: "POST", body: JSON.stringify({ node_ids: nodeIds, instruction, output_type: outputType, negative_prompt: negativePrompt, web_search: webSearch, format, duration_seconds: durationSeconds, upstream_depth: upstreamDepth, provider_id }),
     }),
   listMagicJobs: (projectId: string) => request<MagicJob[]>(`/api/projects/${projectId}/magic/jobs`),
   deleteMagicJob: (jobId: string) => request<void>(`/api/magic/jobs/${jobId}`, { method: "DELETE" }),
@@ -345,10 +437,6 @@ export const api = {
     method: "PATCH", body: JSON.stringify({ title, body }),
   }),
   deleteAsset: (projectId: string, assetId: string) => request<void>(`/api/projects/${projectId}/assets/${assetId}`, { method: "DELETE" }),
-  listContentFormats: () => request<ContentFormat[]>("/api/content-formats"),
-  saveContentFormats: (formats: ContentFormat[]) => request<ContentFormat[]>("/api/content-formats", {
-    method: "PUT", body: JSON.stringify({ formats }),
-  }),
   generateContent: (projectId: string, nodeIds: string[], format: string, title = "", durationSeconds = 90, useLlm = true, instruction = "", saveAsAsset = true, negativePrompt = "") =>
     request<{ asset: ContentAsset | null; node: CanvasNode; run_id: string; used_llm: boolean; message: string }>(`/api/projects/${projectId}/content/generate`, {
       method: "POST", body: JSON.stringify({ node_ids: nodeIds, format, title, duration_seconds: durationSeconds, use_llm: useLlm, instruction, negative_prompt: negativePrompt, save_as_asset: saveAsAsset }),
@@ -361,33 +449,5 @@ export const api = {
   saveNodeAsAsset: (projectId: string, nodeId: string) =>
     request<{ asset: ContentAsset; node: CanvasNode; message: string }>(`/api/projects/${projectId}/nodes/${nodeId}/save-asset`, { method: "POST" }),
 
-  listProviders: () => request<Provider[]>("/api/providers"),
-  activeProvider: () => request<{ provider_id: string | null; model_name: string | null; name?: string; network_mode?: string }>("/api/providers/active"),
-  activateProvider: (id: string) => request<{ provider_id: string; model_name: string }>(`/api/providers/${id}/activate`, { method: "POST" }),
-  saveProvider: (provider: Record<string, unknown>) => request<Provider>("/api/providers", {
-    method: "POST", body: JSON.stringify(provider),
-  }),
-  testProvider: (providerId: string) => request<Record<string, unknown>>(`/api/providers/${providerId}/test`, { method: "POST" }),
-  startProviderTest: (providerId: string) => request<ProviderTestJob>(`/api/providers/${providerId}/test/start`, { method: "POST" }),
-  providerTestJob: (jobId: string) => request<ProviderTestJob>(`/api/providers/test/jobs/${jobId}`),
-  deleteProvider: (providerId: string) => request<void>(`/api/providers/${providerId}`, { method: "DELETE" }),
-  queryProviderQuota: (providerId: string) => request<{ value: string | number; unit: string; route: string }>(`/api/providers/${providerId}/quota`),
-  exportSettings: () => request<Record<string, unknown>>("/api/settings/export"),
-  importSettings: (backup: Record<string, unknown>) => request<{ message: string; missing_paths: string[] }>("/api/settings/import", { method: "POST", body: JSON.stringify(backup) }),
-  discoverModels: (values: { provider_id?: string; base_url: string; api_key?: string | null; timeout_seconds: number; network_mode: string; proxy_url?: string | null; proxy_username?: string | null; proxy_password?: string | null }) =>
-    request<{ models: string[]; count: number; latency_ms: number; message: string }>("/api/providers/discover-models", {
-      method: "POST", body: JSON.stringify(values),
-    }),
-  getSecurity: () => request<{ protect_internal_data: boolean }>("/api/settings/security"),
-  getWebSearch: () => request<{ provider: "mcp" | "deepseek" | null; message: string; deepseek_ready: boolean; mcp_ready: boolean }>("/api/settings/web-search"),
-  getDeepSeekWeb: () => request<DeepSeekWebConfig>("/api/settings/deepseek-web"),
-  saveDeepSeekWeb: (config: DeepSeekWebConfig) => request<DeepSeekWebConfig>("/api/settings/deepseek-web", { method: "PUT", body: JSON.stringify(config) }),
-  startDeepSeekWebTest: (operation: "search" | "fetch" | "both" | "context", query: string, url: string) => request<WebTestJob>("/api/settings/deepseek-web/test/start", { method: "POST", body: JSON.stringify({ operation, query, url }) }),
-  deepSeekWebTestJob: (jobId: string) => request<WebTestJob>(`/api/settings/deepseek-web/test/jobs/${jobId}`),
-  getMcpSearch: () => request<McpSearchConfig>("/api/settings/mcp-search"),
-  saveMcpSearch: (config: McpSearchConfig) => request<McpSearchConfig>("/api/settings/mcp-search", { method: "PUT", body: JSON.stringify(config) }),
-  testMcpSearch: () => request<{ tools: string[]; message: string; latency_ms: number; endpoint: string; search_tool: string; search_tool_available: boolean; network_mode: string }>("/api/settings/mcp-search/test", { method: "POST" }),
-  saveSecurity: (protect_internal_data: boolean) => request<{ protect_internal_data: boolean }>("/api/settings/security", {
-    method: "PUT", body: JSON.stringify({ protect_internal_data }),
-  }),
+
 };

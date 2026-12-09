@@ -114,6 +114,7 @@ class NodeSummaryRequest(BaseModel):
 
 class QuickResearchRequest(BaseModel):
     source_id: str | None = None
+    provider_id: str | None = None
     query: str = Field(min_length=2, max_length=500)
     finding_count: int = Field(default=20, ge=3, le=20)
     use_llm: bool = True
@@ -131,6 +132,7 @@ WEB_SEARCH_NODE_TYPES = frozenset({"insight", "challenge", "creative_pattern", "
 
 class MagicRequest(BaseModel):
     node_ids: list[str] = Field(min_length=1, max_length=20)
+    provider_id: str | None = None
     instruction: str = Field(min_length=2, max_length=1000)
     output_type: Literal["insight", "challenge", "creative_pattern", "note", "output"] = "insight"
     negative_prompt: str = Field(default="", max_length=2000)

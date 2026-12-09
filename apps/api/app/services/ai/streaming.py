@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from app.services.ai.cancellation import CancellationToken, cancellation_scope, check_cancelled, current_token
+from app.services.ai.provider_health import ProviderHTTPError, ProviderUnavailable
 
 
 class StreamUnsupported(RuntimeError):
@@ -24,8 +25,9 @@ class ThinkingUnsupported(RuntimeError):
     pass
 
 
-class ModelStreamTimeout(RuntimeError):
-    pass
+class ModelStreamTimeout(ProviderUnavailable):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, reason="timeout")
 
 
 def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: dict[str, Any],
@@ -103,7 +105,7 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
                                     report(f"{message}，准备切换下一条线路", level="warning")
                                     continue
                                 advice = {400: "检查模型参数及最大输出限制", 401: "检查 API Key", 403: "检查模型访问权限", 404: "检查接口地址和模型 ID", 429: "检查额度或稍后重试"}.get(response.status_code, "检查供应商服务及代理设置")
-                                raise RuntimeError(f"{message}。建议：{advice}")
+                                raise ProviderHTTPError(response.status_code, f"{message}。建议：{advice}")
                             if "text/event-stream" not in response.headers.get("content-type", ""):
                                 response.read()
                                 data = response.json()
@@ -181,7 +183,7 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
                                 consume("\n".join(event_lines))
                             check_cancelled()
                             if not finish and not done:
-                                raise RuntimeError("模型响应流意外中断，未收到完成标记；已接收草稿已保留，请重试")
+                                raise ProviderUnavailable("模型响应流意外中断，未收到完成标记；已接收草稿已保留，请重试")
                             state.update(stage="complete", finish_reason=finish)
                             report(f"模型响应接收完成 · 正文 {state['content_chars']} 字符 · 结束原因 {finish or 'DONE'}")
                             result = {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}],
@@ -195,11 +197,11 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
                 check_cancelled()
                 message = gateway._connection_error(exc)
                 if received or isinstance(exc, httpx.ReadTimeout):
-                    error_type = ModelStreamTimeout if isinstance(exc, httpx.ReadTimeout) else RuntimeError
+                    error_type = ModelStreamTimeout if isinstance(exc, httpx.TimeoutException) else ProviderUnavailable
                     raise error_type(f"模型生成中断：{message}。已接收草稿已保留，请重试") from exc
                 errors.append(f"{route}：{message}")
                 report(f"{route}失败：{message}" + ("，尝试下一条线路" if index + 1 < len(routes) else ""), level="warning")
-        raise RuntimeError(f"模型网络连接失败：{'；'.join(errors)}。请检查全局网络、模型独立代理和超时设置")
+        raise ProviderUnavailable(f"模型网络连接失败：{'；'.join(errors)}。请检查全局网络、模型独立代理和超时设置")
     except Exception as exc:
         check_cancelled()
         if isinstance(exc, StreamUnsupported):
