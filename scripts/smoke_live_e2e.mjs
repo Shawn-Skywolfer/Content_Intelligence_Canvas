@@ -400,6 +400,13 @@ async function run(options) {
         await tab('大模型与代理').click();
         testedProvider = previousProvider;
         const providerSelect = page.locator('.provider-selection select');
+        const legacySettings = page.getByText('推理、测试与额度设置', exact);
+        const shortTestSection = page.locator('summary').filter({ has: page.getByText('短文本测试', exact) });
+        async function openShortTest() {
+          if (await shortTestSection.isVisible() && !await shortTestSection.evaluate(summary => summary.parentElement.open)) {
+            await shortTestSection.click();
+          }
+        }
         if (options.provider) {
           if (previousProvider) await providerSelect.selectOption(previousProvider);
           const config = options.provider;
@@ -410,10 +417,10 @@ async function run(options) {
           await field('当前调用模型').fill(config.model);
           await field('网络连接方式').selectOption('inherit');
           await field('模型上下文窗口（token）').fill(String(config.context));
-          await visibleText('推理、测试与额度设置');
-          await page.getByText('推理、测试与额度设置', exact).click();
+          if (await legacySettings.isVisible()) await legacySettings.click();
           await field('思考模式').selectOption(config.reasoning);
-          await field('启用流式接收（实验）').setChecked(config.stream);
+          await page.getByLabel(/^(实时显示模型输出|启用流式接收（实验）)$/).setChecked(config.stream);
+          await openShortTest();
           await field('短文本测试模型').fill('');
           await field('模型数据边界').selectOption(config.internal ? 'internal' : 'external');
           const response = await uiResponse('/api/providers', () => {
@@ -429,6 +436,7 @@ async function run(options) {
         const current = await api('/api/providers/active');
         assert(current.provider_id === testedProvider && current.model_name, '默认模型未激活或在运行中被切换');
         await providerSelect.selectOption(testedProvider);
+        await openShortTest();
         const testJob = await (await uiResponse(`/api/providers/${part(testedProvider)}/test/start`, () => button('短文本实测').click())).json();
         const job = await poll(testJob, `/api/providers/test/jobs/${jobId(testJob)}`, 90_000, '短文本实测');
         const result = completed(job, '短文本实测');
