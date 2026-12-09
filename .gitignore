@@ -13,3 +13,4 @@ docs/retrieval-evaluation.json
 
 *.tsbuildinfo
 bilingual-screenshots/
+release-artifacts/
