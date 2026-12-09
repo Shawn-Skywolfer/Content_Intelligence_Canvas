@@ -198,6 +198,11 @@ class WorkspaceRepository:
                 );
                 """
             )
+            project_columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
+            if "default_source_id" not in project_columns:
+                db.execute("ALTER TABLE projects ADD COLUMN default_source_id TEXT")
+            if "source_ids_json" not in project_columns:
+                db.execute("ALTER TABLE projects ADD COLUMN source_ids_json TEXT NOT NULL DEFAULT '[]'")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(canvas_nodes)")}
             if "summary" not in columns:
                 db.execute("ALTER TABLE canvas_nodes ADD COLUMN summary TEXT")
@@ -265,14 +270,30 @@ class WorkspaceRepository:
             item["is_external"] = bool(item["is_external"])
         return item
 
-    def create_project(self, name: str, idea: str, brief: str = "", language: str = "zh-CN") -> dict[str, Any]:
+    @staticmethod
+    def _wiki_binding(default_source_id: str | None, source_ids: list[str] | None) -> dict[str, Any]:
+        source_ids = list(dict.fromkeys(source_id.strip() for source_id in source_ids or [] if source_id.strip()))
+        default_source_id = (default_source_id or "").strip() or next(iter(source_ids), None)
+        if default_source_id and default_source_id not in source_ids:
+            source_ids.append(default_source_id)
+        return {"default_source_id": default_source_id, "source_ids_json": json.dumps(source_ids)}
+
+    @staticmethod
+    def _project(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["source_ids"] = json.loads(item.pop("source_ids_json"))
+        return item
+
+    def create_project(self, name: str, idea: str, brief: str = "", language: str = "zh-CN", *,
+                       default_source_id: str | None = None, source_ids: list[str] | None = None) -> dict[str, Any]:
         project_id = f"prj_{uuid.uuid4().hex}"
         canvas_id = f"cnv_{uuid.uuid4().hex}"
         now = utc_now()
         with self._connect() as db:
             db.execute(
-                "INSERT INTO projects(id,name,idea,brief,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                (project_id, name, idea, brief, now, now),
+                """INSERT INTO projects(id,name,idea,brief,created_at,updated_at,default_source_id,source_ids_json)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (project_id, name, idea, brief, now, now, *self._wiki_binding(default_source_id, source_ids).values()),
             )
             db.execute(
                 "INSERT INTO canvases(id,project_id,viewport_json,updated_at) VALUES(?,?,?,?)",
@@ -301,12 +322,12 @@ class WorkspaceRepository:
 
     def list_projects(self) -> list[dict[str, Any]]:
         with self._connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM projects ORDER BY updated_at DESC")]
+            return [self._project(row) for row in db.execute("SELECT * FROM projects ORDER BY updated_at DESC")]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-            return dict(row) if row else None
+            return self._project(row) if row else None
 
     @staticmethod
     def _project_brief_node(db: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
@@ -317,12 +338,21 @@ class WorkspaceRepository:
 
     def update_project(self, project_id: str, values: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {key: value for key, value in values.items() if key in {"name", "idea", "brief", "status"}}
-        if not allowed:
-            return self.get_project(project_id)
-        allowed["updated_at"] = utc_now()
-        assignments = ",".join(f"{key}=?" for key in allowed)
         needs_brief_node = False
         with self._connect() as db:
+            if "default_source_id" in values or values.get("source_ids") is not None:
+                db.execute("BEGIN IMMEDIATE")
+                current = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+                if current is None:
+                    return None
+                source_ids = values.get("source_ids")
+                if source_ids is None:
+                    source_ids = self._project(current)["source_ids"]
+                allowed.update(self._wiki_binding(values.get("default_source_id"), source_ids))
+            if not allowed:
+                return self.get_project(project_id)
+            allowed["updated_at"] = utc_now()
+            assignments = ",".join(f"{key}=?" for key in allowed)
             brief_node = self._project_brief_node(db, project_id) if "brief" in allowed else None
             if brief_node and brief_node["locked"] and brief_node["body"] != allowed["brief"]:
                 raise ValueError("内容简报节点已锁定，请先在白板中解锁再修改简报")

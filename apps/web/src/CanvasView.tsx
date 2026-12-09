@@ -4,13 +4,14 @@ import { PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useS
 import Markdown from "./MarkdownContent";
 import WikiEvidence from "./WikiEvidence";
 import CanvasToolbar from "./CanvasToolbar";
+import { boundWikiIds, WikiBindingFields, wikiLabel } from "./WikiBinding";
 
 import {
   applyNodeChanges, Background, Connection, ConnectionMode, Controls, Edge, EdgeChange, Handle,
   MarkerType, MiniMap, Node, NodeChange, NodeProps, NodeResizer, Position, ReactFlow, ReactFlowInstance,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { api, CanvasData, CanvasEdge, CanvasNode, ContentFormat, MagicJob, Project, downloadUrl } from "./api";
+import { api, CanvasData, CanvasEdge, CanvasNode, ContentFormat, MagicJob, Project, Source, WikiBinding, downloadUrl } from "./api";
 
 const WEB_SEARCH_TYPES = new Set(["insight", "challenge", "creative_pattern", "note"]);
 
@@ -173,6 +174,35 @@ function PageHeader({ title, actions }: { title: string; actions?: React.ReactNo
   return <header className="page-header"><div><h1>{title}</h1></div>{actions && <div className="page-actions">{actions}</div>}</header>;
 }
 
+function CanvasWikiBinding({ project, sources, onChanged, setStatus }: {
+  project: Project; sources: Source[]; onChanged: (project: Project) => void; setStatus: (value: string) => void;
+}) {
+  const [draft, setDraft] = useState<WikiBinding>();
+  const [busy, setBusy] = useState(false);
+  const ids = boundWikiIds(project);
+  const currentId = project.default_source_id ?? ids[0];
+  const current = sources.find((source) => source.id === currentId);
+  const label = current ? wikiLabel(current) : currentId ? t("不可用") : t("未绑定");
+  return <details className="canvas-wiki-binding">
+    <summary>{t("当前 Wiki：{0}", label)}{ids.length > 1 && <> · {t("关联 Wiki（{0}）", ids.length)}</>}</summary>
+    <form onSubmit={async (event) => {
+      event.preventDefault();
+      if (!draft) return;
+      setBusy(true);
+      try {
+        onChanged(await api.updateProject(project.id, draft));
+        setDraft(undefined);
+        setStatus(t("项目知识库已保存"));
+      } catch (error) {
+        setStatus(error instanceof Error ? uiMessage(error.message) : t("请求失败"));
+      } finally { setBusy(false); }
+    }}>
+      <WikiBindingFields sources={sources} value={draft ?? project} disabled={busy} onChange={setDraft} />
+      <button className="secondary" disabled={!draft || busy}>{t("保存项目知识库")}</button>
+    </form>
+  </details>;
+}
+
 const TASK_STATUS: Record<string, string> = labels({ running: "运行中", paused: "已暂停", failed: "失败", cancelled: "已取消", completed: "已完成" });
 const NETWORK_LABELS: Record<string, string> = labels({ inherit: "继承全局网络设置", auto: "自动（系统代理优先）", direct: "直连", system_proxy: "系统代理", custom_proxy: "企业代理" });
 
@@ -239,8 +269,10 @@ function TaskDetails({ job, nodes, formats, controls, pending, message, onClose,
   </div>;
 }
 
-export default function CanvasView({ project, canvas, selectedIds, setSelectedIds, onChange, onRefresh, beforeGenerate, setStatus }: {
+export default function CanvasView({ project, sources, onProjectChanged, canvas, selectedIds, setSelectedIds, onChange, onRefresh, beforeGenerate, setStatus }: {
   project: Project | null;
+  sources?: Source[];
+  onProjectChanged?: (project: Project) => void;
   canvas: CanvasData | null;
   selectedIds: string[];
   setSelectedIds: (ids: string[]) => void;
@@ -844,7 +876,8 @@ export default function CanvasView({ project, canvas, selectedIds, setSelectedId
   }
 
   return <div className="canvas-page">
-    <PageHeader title={activeProject.name} />
+    <PageHeader title={activeProject.name} actions={sources && onProjectChanged && <CanvasWikiBinding
+      key={activeProject.id} project={activeProject} sources={sources} onChanged={onProjectChanged} setStatus={setStatus} />} />
     <div className="canvas-shortcuts"><span>{t("卡片显示模型摘要，点击展开全文")}</span><span>{t("双击正文编辑 Markdown")}</span><span>{t("四向端口拖出有向连线")}</span><span>{t("框选或 Ctrl 多选")}</span><span>{t("Ctrl+Z 撤回")}</span><span>{t("Delete 删除")}</span><span>{t("N 新建节点")}</span></div>
     <div className="canvas-workspace flow-workspace">
       <section className={`board-wrap${panningRight ? " panning-right" : ""}`} ref={boardElementRef}

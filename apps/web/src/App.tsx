@@ -9,10 +9,11 @@ import GlobalNetworkSettings from "./GlobalNetworkSettings";
 import DeepSeekWebSettings from "./DeepSeekWebSettings";
 import { ProviderRuntimeSettings } from "./ProviderRuntimeSettings";
 import AdminDashboard from "./AdminDashboard";
+import { boundWikiIds, enabledWikis, WikiBindingFields, wikiLabel } from "./WikiBinding";
 import { installUsageTracker, isAdminHash, syncUsageLocale } from "./usage";
 import {
   api, CanvasData, CanvasEdge, CanvasNode, ContentAsset, ContentFormat,
-  Project, Provider, ResearchJob, ResearchRun, Source, McpSearchConfig, RefreshJob,
+  Project, Provider, ResearchJob, ResearchRun, Source, McpSearchConfig, RefreshJob, KnowledgePolicy, WikiBinding,
 } from "./api";
 
 type View = "home" | "research" | "canvas" | "content" | "settings";
@@ -151,6 +152,7 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
   projectRef.current = projectId;
   const readSequence = useRef(0);
   const [sources, setSources] = useState<Source[]>([]);
+  const [knowledgePolicy, setKnowledgePolicy] = useState<KnowledgePolicy>();
   const [canvas, setCanvas] = useState<CanvasData | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [assets, setAssets] = useState<ContentAsset[]>([]);
@@ -171,17 +173,26 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
   useEffect(() => { try { window.localStorage.setItem("cic.sidebar.collapsed", String(sidebarCollapsed)); } catch { /* 私密窗口仍可折叠 */ } }, [sidebarCollapsed]);
 
   useEffect(() => {
-    Promise.all([api.health(), api.listProjects(), api.listSources()])
-      .then(([health, projectItems, sourceItems]) => {
+    Promise.all([api.health(), api.listProjects()])
+      .then(([health, projectItems]) => {
         healthPhase.current = health.phase ?? "";
         setProjects(projectItems);
-        setSources(sourceItems);
         const active = projectItems.find((item) => item.status !== "archived");
         if (active) setProjectId(active.id);
         setStatus(t("工作台已就绪"));
       })
       .catch((error) => setStatus(t("无法连接后端：{0}", errorText(error))));
   }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    api.knowledgePolicy().then((policy) => { if (active) setKnowledgePolicy(policy); })
+      .catch((error) => { if (active && view === "settings") setStatus(errorText(error)); });
+    api.listSources().then((items) => { if (active) setSources(items); })
+      .catch((error) => { if (active) setStatus(errorText(error)); });
+    return () => { active = false; };
+  }, [visible, view]);
 
   useEffect(() => {
     if (!projectId) { installCanvas(null); setAssets([]); return; }
@@ -273,10 +284,10 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     catch (error) { setStatus(t("打开快速研究失败：{0}", errorText(error))); }
   }
 
-  async function createProject(idea: string, name: string, brief: string) {
+  async function createProject(idea: string, name: string, brief: string, binding: WikiBinding) {
     setBusy(true);
     try {
-      const project = await api.createProject(idea, name, brief);
+      const project = await api.createProject(idea, name, brief, binding);
       setProjects((current) => [project, ...current]);
       setProjectId(project.id);
       setView("research");
@@ -308,12 +319,16 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     } catch (error) { setStatus(errorText(error)); }
   }
 
+  function updateProjectInList(updated: Project) {
+    setProjects((current) => current.map((item) => item.id === updated.id ? updated : item));
+  }
+
   const content = (() => {
-    if (view === "home") return <HomeView projects={projects} activeId={projectId} busy={busy} onCreate={createProject} onOpen={openCanvas} onArchive={archiveProject} onDelete={deleteProject} />;
-    if (view === "research") return <ResearchView onConfigureSources={() => { void navigate("settings"); }} sources={sources} project={activeProject} busy={busy} setBusy={setBusy} setStatus={setStatus} beforeRun={flushCanvas} onProjectChanged={(updated) => { setProjects((current) => current.map((item) => item.id === updated.id ? updated : item)); installCanvas(null); setDirty(false); }} onDone={async (nodeIds) => { await flushCanvas(); await refreshCanvas(true); setSelectedIds(nodeIds); setView("canvas"); }} />;
-    if (view === "canvas") return canvasError ? <div className="canvas-recovery"><strong>{t("白板加载失败")}</strong><p>{uiMessage(canvasError)}</p><button className="primary" onClick={() => { void refreshCanvas().catch((error) => setCanvasError(errorText(error))); }}>{t("重新读取白板")}</button></div> : <CanvasErrorBoundary key={projectId} onRetry={refreshCanvas}><CanvasView project={activeProject} canvas={canvas} selectedIds={selectedIds} setSelectedIds={setSelectedIds} onChange={changeCanvas} onRefresh={refreshCanvas} beforeGenerate={flushCanvas} setStatus={setStatus} /></CanvasErrorBoundary>;
+    if (view === "home") return <HomeView projects={projects} sources={sources} activeId={projectId} busy={busy} onCreate={createProject} onOpen={openCanvas} onArchive={archiveProject} onDelete={deleteProject} />;
+    if (view === "research") return <ResearchView key={projectId} onConfigureSources={() => { void navigate("settings"); }} sources={sources} project={activeProject} busy={busy} setBusy={setBusy} setStatus={setStatus} beforeRun={flushCanvas} onProjectChanged={updateProjectInList} onBriefChanged={(updated) => { updateProjectInList(updated); installCanvas(null); setDirty(false); }} onDone={async (nodeIds) => { await flushCanvas(); await refreshCanvas(true); setSelectedIds(nodeIds); setView("canvas"); }} />;
+    if (view === "canvas") return canvasError ? <div className="canvas-recovery"><strong>{t("白板加载失败")}</strong><p>{uiMessage(canvasError)}</p><button className="primary" onClick={() => { void refreshCanvas().catch((error) => setCanvasError(errorText(error))); }}>{t("重新读取白板")}</button></div> : <CanvasErrorBoundary key={projectId} onRetry={refreshCanvas}><CanvasView project={activeProject} sources={sources} onProjectChanged={updateProjectInList} canvas={canvas} selectedIds={selectedIds} setSelectedIds={setSelectedIds} onChange={changeCanvas} onRefresh={refreshCanvas} beforeGenerate={flushCanvas} setStatus={setStatus} /></CanvasErrorBoundary>;
     if (view === "content") return <AssetView project={activeProject} assets={assets} onChanged={() => refreshCanvas(true)} onOpenNode={(id) => { setSelectedIds([id]); void openCanvas(projectId); }} setStatus={setStatus} />;
-    return <SettingsView sources={sources} setSources={setSources} setStatus={setStatus} />;
+    return <SettingsView sources={sources} setSources={setSources} setStatus={setStatus} policy={knowledgePolicy} />;
   })();
 
   return <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
@@ -358,18 +373,20 @@ function EmptyProject() {
   return <div className="empty-state"><strong>{t("请先创建或选择一个项目")}</strong><p>{t("项目会保存想法、研究、白板节点和最终内容资产。")}</p></div>;
 }
 
-function HomeView({ projects, activeId, busy, onCreate, onOpen, onArchive, onDelete }: {
-  projects: Project[]; activeId: string; busy: boolean;
-  onCreate: (idea: string, name: string, brief: string) => void; onOpen: (id: string) => void;
+function HomeView({ projects, sources, activeId, busy, onCreate, onOpen, onArchive, onDelete }: {
+  projects: Project[]; sources: Source[]; activeId: string; busy: boolean;
+  onCreate: (idea: string, name: string, brief: string, binding: WikiBinding) => void; onOpen: (id: string) => void;
   onArchive: (project: Project) => void; onDelete: (project: Project) => void;
 }) {
   const [idea, setIdea] = useState(""); const [name, setName] = useState(""); const [brief, setBrief] = useState("");
+  const [binding, setBinding] = useState<WikiBinding>({});
   return <>
     <PageHeader title={t("项目")} />
     <section className="hero-create card">
       <textarea aria-label={t("研究主题")} value={idea} onChange={(event) => setIdea(event.target.value)} placeholder={t("例如：人工智能数据中心的电力问题，正在带来哪些新的内容机会？")} />
       <div className="create-details"><input aria-label={t("项目名称（可选）")} value={name} onChange={(event) => setName(event.target.value)} placeholder={t("项目名称（可选）")} /><input aria-label={t("内容简报")} value={brief} onChange={(event) => setBrief(event.target.value)} placeholder={t("受众、目标或限制条件（可选）")} /></div>
-      <button data-usage-action="create_project" className="primary large" disabled={busy || idea.trim().length < 2} onClick={() => onCreate(idea, name, brief)}>{t("创建项目并开始探索")}</button>
+      {enabledWikis(sources).length > 0 && <WikiBindingFields sources={sources} value={binding} disabled={busy} onChange={setBinding} />}
+      <button data-usage-action="create_project" className="primary large" disabled={busy || idea.trim().length < 2} onClick={() => onCreate(idea, name, brief, binding)}>{t("创建项目并开始探索")}</button>
     </section>
     <section className="section-block"><div className="section-title"><h2>{t("最近项目")}</h2><span>{projects.filter((item) => item.status !== "archived").length}  {t("个进行中 ·")} {projects.filter((item) => item.status === "archived").length}  {t("个已归档")}</span></div>
       <div className="project-grid">{projects.filter((item) => item.status !== "archived").map((project) => <article className={`project-card ${activeId === project.id ? "current" : ""}`} key={project.id}>
@@ -381,14 +398,17 @@ function HomeView({ projects, activeId, busy, onCreate, onOpen, onArchive, onDel
   </>;
 }
 
-function ResearchView({ onConfigureSources, sources, project, busy, setBusy, setStatus, beforeRun, onProjectChanged, onDone }: { onConfigureSources: () => void; sources: Source[]; project: Project | null; busy: boolean; setBusy: (value: boolean) => void; setStatus: (value: string) => void; beforeRun: () => Promise<void>; onProjectChanged: (project: Project) => void; onDone: (nodeIds: string[]) => Promise<void> }) {
-  const [sourceId, setSourceId] = useState(sources[0]?.id ?? ""); const [query, setQuery] = useState(project?.idea ?? ""); const [count, setCount] = useState("20");
+function ResearchView({ onConfigureSources, sources, project, busy, setBusy, setStatus, beforeRun, onProjectChanged, onBriefChanged, onDone }: { onConfigureSources: () => void; sources: Source[]; project: Project | null; busy: boolean; setBusy: (value: boolean) => void; setStatus: (value: string) => void; beforeRun: () => Promise<void>; onProjectChanged: (project: Project) => void; onBriefChanged: (project: Project) => void; onDone: (nodeIds: string[]) => Promise<void> }) {
+  const [selectedSource, setSelectedSource] = useState<string>(); const [query, setQuery] = useState(project?.idea ?? ""); const [count, setCount] = useState("20");
   const [brief, setBrief] = useState(project?.brief ?? "");
   const [savingBrief, setSavingBrief] = useState(false);
   const [briefMessage, setBriefMessage] = useState("");
   const [job, setJob] = useState<ResearchJob | null>(null);
   const [history, setHistory] = useState<ResearchRun[]>([]);
-  useEffect(() => { if (!sourceId && sources[0]) setSourceId(sources[0].id); }, [sourceId, sources]);
+  const wikis = enabledWikis(sources);
+  const bound = boundWikiIds(project);
+  const sourceId = selectedSource ?? (project?.default_source_id || bound[0] || wikis[0]?.id || "");
+  const sourceAvailable = wikis.some((source) => source.id === sourceId);
   useEffect(() => { if (project) { setQuery(project.idea); setBrief(project.brief); setBriefMessage(""); } }, [project?.id]);
   useEffect(() => {
     if (!project?.id) { setHistory([]); return; }
@@ -405,7 +425,7 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
     const text = brief.trim();
     if (text !== activeProject.brief) {
       const updated = await api.updateProject(activeProject.id, { brief: text });
-      onProjectChanged(updated); setBrief(updated.brief);
+      onBriefChanged(updated); setBrief(updated.brief);
     }
     setBriefMessage(text ? t("简报已保存并同步到白板，研究将使用这些创作要求") : t("简报留空，将直接围绕研究问题展开"));
   }
@@ -419,7 +439,19 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
     try { await api.deleteResearchRun(activeProject.id, item.id); setHistory((current) => current.filter((run) => run.id !== item.id)); setStatus(t("已删除研究记录，白板节点保留")); }
     catch (error) { setStatus(t("删除研究记录失败：{0}", errorText(error))); }
   }
-  async function run() { if (!sourceId || !query.trim()) return; setBusy(true); setStatus(t("研究任务已启动，可在进度框查看当前阶段"));
+  async function saveWiki() {
+    setBusy(true);
+    try {
+      const updated = await api.updateProject(activeProject.id, {
+        default_source_id: sourceId, source_ids: bound.length > 1 ? [...new Set([...bound, sourceId])] : [sourceId],
+      });
+      onProjectChanged(updated);
+      setSelectedSource(undefined);
+      setStatus(t("项目知识库已保存"));
+    } catch (error) { setStatus(errorText(error)); }
+    finally { setBusy(false); }
+  }
+  async function run() { if (!sourceAvailable || !query.trim()) return; setBusy(true); setStatus(t("研究任务已启动，可在进度框查看当前阶段"));
     try {
       if (!count.trim() || !Number.isInteger(Number(count)) || Number(count) < 3 || Number(count) > 20) throw new Error(t("研究发现数量请输入 3–20 的整数"));
       await beforeRun();
@@ -443,9 +475,16 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
   return <><PageHeader title={t("快速研究")} />
     <section className="research-layout"><div className="card research-form"><div className="field"><label htmlFor="research-question">{t("研究问题")}</label><textarea id="research-question" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
       <div className="research-brief"><div className="section-title"><div className="heading-with-info"><h3>{t("内容简报")}</h3><InfoTip>{t("保存后会显示在白板「01 输入与简报」的「内容简报」节点；开始研究时自动保存，并作为研究与后续内容创作的要求。")}</InfoTip></div><button type="button" className="text-button" disabled={busy || savingBrief || !!brief.trim()} onClick={() => setBrief(t("目标受众：\n传播目标：\n输出形式：\n核心关注：\n语气与限制："))}>{t("插入简报模板")}</button></div><label>{t("受众、目标与创作要求（可选）")}<textarea value={brief} maxLength={5000} rows={6} disabled={busy || savingBrief} onChange={(event) => { setBrief(event.target.value); setBriefMessage(t("简报有修改，开始研究时会自动保存，也可单独保存")); }} /></label><button type="button" className="secondary" disabled={busy || savingBrief} onClick={saveBrief}>{savingBrief ? t("正在保存…") : t("保存简报")}</button>{briefMessage && <p role="status" className="brief-feedback">{briefMessage}</p>}</div>
-      <div className="field"><label htmlFor="research-source">{t("内部知识源")}</label><select id="research-source" disabled={!sources.length} value={sourceId} onChange={(e) => setSourceId(e.target.value)}>{!sources.length && <option value="">{t("尚未添加知识源")}</option>}{sources.map((source) => <option value={source.id} key={source.id}>{source.name}</option>)}</select>{!sources.length && <button type="button" className="secondary" onClick={onConfigureSources}>{t("添加知识源")}</button>}</div>
+      <div className="field"><label htmlFor="research-source">{t("内部知识源")}</label>
+        <select id="research-source" disabled={!wikis.length || busy} value={sourceId} onChange={(event) => setSelectedSource(event.target.value)}>
+          {!sourceAvailable && <option value={sourceId} disabled>{sourceId ? t("所选知识库不存在或已停用，请重新选择") : t("尚未添加知识源")}</option>}
+          {wikis.map((source) => <option value={source.id} key={source.id}>{wikiLabel(source)}</option>)}
+        </select>
+        {wikis.length > 0 ? <button type="button" className="secondary" disabled={busy || savingBrief || !sourceAvailable || sourceId === project.default_source_id} onClick={saveWiki}>{t("保存为项目默认 Wiki")}</button>
+          : <button type="button" className="secondary" onClick={onConfigureSources}>{t("查看知识源")}</button>}
+      </div>
       <div className="inline-fields"><label>{t("研究发现数量")} (3–20)<input type="number" min="3" max="20" aria-label={t("研究发现数量")} value={count} onChange={(e) => setCount(e.target.value)} /></label><InfoTip>{t("可填 3–20 条，默认 20 条。数量越多，研究耗时越长；证据不足时会少于目标数量，不凑数。另生成三条内容方向。")}</InfoTip></div>
-      <button data-usage-action="start_research" className="primary large" disabled={busy || savingBrief || !sourceId || !query.trim() || !count.trim() || !Number.isInteger(Number(count)) || Number(count) < 3 || Number(count) > 20} onClick={run}>{busy ? t("正在研究…") : t("开始快速研究")}</button>
+      <button data-usage-action="start_research" className="primary large" disabled={busy || savingBrief || !sourceAvailable || !query.trim() || !count.trim() || !Number.isInteger(Number(count)) || Number(count) < 3 || Number(count) > 20} onClick={run}>{busy ? t("正在研究…") : t("开始快速研究")}</button>
       {job && <div className={`research-progress ${job.status}`} aria-live="polite"><div className="progress-heading"><div><small>{job.status === "failed" ? t("任务失败") : job.status === "completed" ? t("任务完成") : t("实时研究进度")}</small><strong>{uiMessage(job.phase)}</strong></div><b>{Math.round(job.progress)}%</b></div><div className="progress-track"><i style={{ width: `${Math.max(2, job.progress)}%` }} /></div><p>{uiMessage(job.detail)}</p></div>}</div>
     </section>
     <section className="research-history" aria-label={t("历史研究")}><div className="section-title"><h2>{t("历史研究")}</h2><span>{t("当前项目 ·")} {history.length}  {t("次")}</span></div>
@@ -499,7 +538,7 @@ function LegacyCanvasView({ project, canvas, selectedIds, setSelectedIds, onChan
   </div>;
 }
 
-function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; setSources: (sources: Source[]) => void; setStatus: (value: string) => void }) {
+function SettingsView({ sources, setSources, setStatus, policy }: { sources: Source[]; setSources: (sources: Source[]) => void; setStatus: (value: string) => void; policy?: KnowledgePolicy }) {
   const [tab, setTab] = useState<"sources" | "models" | "mcp" | "formats" | "security" | "network">("sources");
   const [mcpRevision, setMcpRevision] = useState(0);
   const [mcp, setMcp] = useState<McpSearchConfig>({ name: "Tavily", url: "https://mcp.tavily.com/mcp/", tool_name: "tavily_search", enabled: false, has_api_key: false, api_key: "", network_mode: "inherit", proxy_url: "", proxy_username: "", has_proxy_password: false });
@@ -526,8 +565,9 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
     && form.quota_unit === String(savedQuota?.quota_unit ?? "");
   useEffect(() => { Promise.all([api.listProviders(), api.getSecurity(), api.activeProvider()]).then(([items, security, active]) => { setProviders(items); setProtect(security.protect_internal_data); setActiveProviderId(active.provider_id); const first = items.find((item) => item.id === active.provider_id) ?? items[0]; if (first) { setSelectedProvider(first.id); setFormFromProvider(first); } }).catch((error) => setModelActivity({ phase: t("加载配置失败"), started: Date.now(), error: errorText(error) })); }, []);
   useEffect(() => { const timer = setInterval(() => setTick((value) => value + 1), 1000); return () => clearInterval(timer); }, []);
-  useEffect(() => { let alive = true; Promise.all(sources.map((source) => api.latestRefresh(source.id).then((job) => [source.id, job] as const).catch(() => [source.id, null] as const))).then((items) => { if (alive) { const found: Record<string, RefreshJob> = {}; for (const [id, job] of items) if (job) found[id] = job; setRefreshJobs((current) => ({ ...current, ...found })); } }); return () => { alive = false; }; }, [sources]);
-  const runningRefreshIds = Object.values(refreshJobs).filter((job) => job.status === "running").map((job) => job.job_id).join("|");
+  const sourceWritable = policy?.admin_managed_knowledge === false;
+  useEffect(() => { if (!sourceWritable) return; let alive = true; Promise.all(sources.map((source) => api.latestRefresh(source.id).then((job) => [source.id, job] as const).catch(() => [source.id, null] as const))).then((items) => { if (alive) { const found: Record<string, RefreshJob> = {}; for (const [id, job] of items) if (job) found[id] = job; setRefreshJobs((current) => ({ ...current, ...found })); } }); return () => { alive = false; }; }, [sources, sourceWritable]);
+  const runningRefreshIds = sourceWritable ? Object.values(refreshJobs).filter((job) => job.status === "running").map((job) => job.job_id).join("|") : "";
   useEffect(() => { if (!runningRefreshIds) return; let alive = true; const poll = () => { runningRefreshIds.split("|").forEach((id) => { api.getRefreshJob(id).then((job) => { if (alive) setRefreshJobs((current) => ({ ...current, [job.source_id]: job })); }).catch((error) => { if (alive) setSourceMessage(t("读取刷新进度失败：{0}", errorText(error))); }); }); }; const timer = setInterval(poll, 700); return () => { alive = false; clearInterval(timer); }; }, [runningRefreshIds]);
   useEffect(() => { api.listContentFormats().then(setFormats).catch((error) => setStatus(errorText(error))); }, []);
   useEffect(() => { api.getMcpSearch().then(setMcp).catch((error) => setStatus(errorText(error))); }, []);
@@ -625,7 +665,18 @@ function SettingsView({ sources, setSources, setStatus }: { sources: Source[]; s
       const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
       tabs[next].click(); tabs[next].focus();
     }}>{t(label)}</button>)}</nav>
-    <div id="settings-panel" role="tabpanel" aria-labelledby={`settings-tab-${tab}`} className="settings-grid settings-tab-body">{tab === "sources" && <section className="card settings-card"><div className="section-title"><div className="heading-with-info"><h2>{t("本地知识源")}</h2><InfoTip>{t("粘贴内容若含工具警告，会自动提取其中的本地目录。桌面版可选择本机文件夹；服务器版请填写服务器目录，或上传包含 _agent_context 的 Wiki ZIP。ZIP 导入 Markdown 文件，其他附件不导入；原始 ZIP 不会被修改。") + " " + t("刷新时模型先阅读 _agent_context/overview.md 和 domain-map.md；研究时按需再读 relations.md，并从原始词条获取证据。")}</InfoTip></div><span>{t("只读，不修改源文件")}</span></div><form onSubmit={addSource}><label>{t("上传 Wiki ZIP（支持服务器版）")}<input type="file" accept=".zip" disabled={busy} onChange={(e) => { void uploadWiki(e.target.files?.[0]); e.target.value = ""; }} /></label><label>{t("知识源名称")}<input value={sourceName} onChange={(e) => setSourceName(e.target.value)} /></label><label>{t("本地知识库文件夹路径")}<div className="folder-picker"><input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} onBlur={() => setSourcePath(cleanSourcePath(sourcePath))} onPaste={(e) => { const pasted = e.clipboardData.getData("text"); if (pasted) { e.preventDefault(); setSourcePath(cleanSourcePath(pasted)); } }} placeholder={t("例如：D:\\LLM-Wiki\\wiki")} /><button type="button" className="secondary" disabled={busy} onClick={browseSource}>{t("浏览文件夹")}</button></div></label><button className="primary" disabled={busy || !sourcePath.trim()}>{t("添加知识源")}</button></form>{sourceMessage && <div className="settings-feedback" role="status">{sourceMessage}</div>}<div className="source-list">{sources.map((source) => { const job = refreshJobs[source.id]; return <div className="source-entry" key={source.id}><div className="source-entry-top"><div><strong>{source.name}</strong><small>{source.root_path}</small></div><div className="source-actions"><button className="secondary" disabled={busy || job?.status === "running"} onClick={() => refreshSource(source.id)}>{job?.status === "running" ? t("刷新中…") : t("刷新知识库")}</button><button className="text-button danger" disabled={busy || job?.status === "running"} onClick={() => removeSource(source)}>{t("移除")}</button></div></div>{job && <div className={`settings-progress ${job.status}`} role="status"><div className="settings-progress-head"><strong>{uiMessage(job.phase)}</strong><span>{job.total ? t("{0} / {1} 个词条", job.processed, job.total) : t("正在准备")}</span></div><div className="settings-progress-track"><i style={{ width: `${job.total ? Math.round(job.processed / job.total * 100) : 0}%` }} /></div><p>{uiMessage(job.detail)}</p>{job.current_path && <p>{t("当前词条：")}<code>{job.current_path}</code></p>}<p>{t("已用")} {formatSeconds(job.elapsed_seconds)} · {job.estimated_total_seconds == null ? t("预计总时长计算中") : t("预计总时长 {0}", formatSeconds(job.estimated_total_seconds))}  {t("· 已更新")} {job.indexed}  {t("· 未变更")} {job.unchanged}  {t("· 警告")} {job.warnings_count}</p>{job.agent_context && <p>{t("模型阅读：")}{job.agent_context.status === "read" ? t("成功{0}，{1}", job.agent_context.model ? `（${job.agent_context.model}）` : "", job.agent_context.summary ?? t("已理解领域图")) : job.agent_context.message ?? t("未读取")}</p>}{job.error && <p className="settings-error">{t("错误：")}{uiMessage(job.error)}</p>}{job.report?.warnings?.length ? <details><summary>{t("查看")} {job.report.warnings.length}  {t("条索引警告")}</summary>{job.report.warnings.map((warning, index) => <p key={index}>{warning.path}：{warning.error}</p>)}</details> : null}</div>}</div>; })}</div></section>}
+    <div id="settings-panel" role="tabpanel" aria-labelledby={`settings-tab-${tab}`} className="settings-grid settings-tab-body">{tab === "sources" && !policy && <p role="status">{t("正在确认知识库管理权限…")}</p>}
+    {tab === "sources" && policy?.admin_managed_knowledge && <section className="card settings-card">
+      <h2>{t("管理员托管知识库")}</h2>
+      <p>{t("当前知识库由管理员统一维护。需要上传、刷新或删除时，请联系管理员。")} <a href="#/admin">{t("打开管理后台")}</a></p>
+      <div className="source-list">
+        {sources.filter((source) => source.enabled && source.parse_status === "ready").map((source) => <article className="source-entry" key={source.id}>
+          <strong>{wikiLabel(source)}</strong>{source.ai_summary && <p>{source.ai_summary}</p>}
+        </article>)}
+        {!sources.some((source) => source.enabled && source.parse_status === "ready") && <p>{t("暂无已就绪的知识库")}</p>}
+      </div>
+    </section>}
+    {tab === "sources" && policy && !policy.admin_managed_knowledge && <section className="card settings-card"><div className="section-title"><div className="heading-with-info"><h2>{t("本地知识源")}</h2><InfoTip>{t("粘贴内容若含工具警告，会自动提取其中的本地目录。桌面版可选择本机文件夹；服务器版请填写服务器目录，或上传包含 _agent_context 的 Wiki ZIP。ZIP 导入 Markdown 文件，其他附件不导入；原始 ZIP 不会被修改。") + " " + t("刷新时模型先阅读 _agent_context/overview.md 和 domain-map.md；研究时按需再读 relations.md，并从原始词条获取证据。")}</InfoTip></div><span>{t("只读，不修改源文件")}</span></div><form onSubmit={addSource}><label>{t("上传 Wiki ZIP（支持服务器版）")}<input type="file" accept=".zip" disabled={busy} onChange={(e) => { void uploadWiki(e.target.files?.[0]); e.target.value = ""; }} /></label><label>{t("知识源名称")}<input value={sourceName} onChange={(e) => setSourceName(e.target.value)} /></label><label>{t("本地知识库文件夹路径")}<div className="folder-picker"><input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} onBlur={() => setSourcePath(cleanSourcePath(sourcePath))} onPaste={(e) => { const pasted = e.clipboardData.getData("text"); if (pasted) { e.preventDefault(); setSourcePath(cleanSourcePath(pasted)); } }} placeholder={t("例如：D:\\LLM-Wiki\\wiki")} /><button type="button" className="secondary" disabled={busy} onClick={browseSource}>{t("浏览文件夹")}</button></div></label><button className="primary" disabled={busy || !sourcePath.trim()}>{t("添加知识源")}</button></form>{sourceMessage && <div className="settings-feedback" role="status">{sourceMessage}</div>}<div className="source-list">{sources.map((source) => { const job = refreshJobs[source.id]; return <div className="source-entry" key={source.id}><div className="source-entry-top"><div><strong>{source.name}</strong><small>{source.root_path}</small></div><div className="source-actions"><button className="secondary" disabled={busy || job?.status === "running"} onClick={() => refreshSource(source.id)}>{job?.status === "running" ? t("刷新中…") : t("刷新知识库")}</button><button className="text-button danger" disabled={busy || job?.status === "running"} onClick={() => removeSource(source)}>{t("移除")}</button></div></div>{job && <div className={`settings-progress ${job.status}`} role="status"><div className="settings-progress-head"><strong>{uiMessage(job.phase)}</strong><span>{job.total ? t("{0} / {1} 个词条", job.processed, job.total) : t("正在准备")}</span></div><div className="settings-progress-track"><i style={{ width: `${job.total ? Math.round(job.processed / job.total * 100) : 0}%` }} /></div><p>{uiMessage(job.detail)}</p>{job.current_path && <p>{t("当前词条：")}<code>{job.current_path}</code></p>}<p>{t("已用")} {formatSeconds(job.elapsed_seconds)} · {job.estimated_total_seconds == null ? t("预计总时长计算中") : t("预计总时长 {0}", formatSeconds(job.estimated_total_seconds))}  {t("· 已更新")} {job.indexed}  {t("· 未变更")} {job.unchanged}  {t("· 警告")} {job.warnings_count}</p>{job.agent_context && <p>{t("模型阅读：")}{job.agent_context.status === "read" ? t("成功{0}，{1}", job.agent_context.model ? `（${job.agent_context.model}）` : "", job.agent_context.summary ?? t("已理解领域图")) : job.agent_context.message ?? t("未读取")}</p>}{job.error && <p className="settings-error">{t("错误：")}{uiMessage(job.error)}</p>}{job.report?.warnings?.length ? <details><summary>{t("查看")} {job.report.warnings.length}  {t("条索引警告")}</summary>{job.report.warnings.map((warning, index) => <p key={index}>{warning.path}：{warning.error}</p>)}</details> : null}</div>}</div>; })}</div></section>}
       {tab === "network" && <GlobalNetworkSettings key={settingsImportRevision} />}
     {tab === "models" && <section className="card settings-card">
         <p className="model-default-notice">{t("默认模型")} · {providers.find((item) => item.id === activeProviderId)?.name ?? t("未配置")} · {providers.find((item) => item.id === activeProviderId)?.model_name ?? t("无模型")}<InfoTip>{t("测试其他配置成功不会自动切换默认模型。")}</InfoTip></p>

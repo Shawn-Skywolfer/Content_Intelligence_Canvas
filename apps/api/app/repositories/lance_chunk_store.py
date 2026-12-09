@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Any, Sequence
 
 import lancedb
@@ -17,6 +18,7 @@ class LanceChunkStore:
         database_dir.mkdir(parents=True, exist_ok=True)
         self.db = lancedb.connect(str(database_dir))
         self.vector_dimensions = vector_dimensions
+        self._write_lock = Lock()
 
     def _schema(self) -> pa.Schema:
         return pa.schema(
@@ -45,19 +47,25 @@ class LanceChunkStore:
         return self.db.open_table(self.TABLE_NAME)
 
     def replace_document(self, document_id: str, chunks: Sequence[WikiChunk], vectors: Sequence[list[float]]) -> None:
-        table = self._table()
         safe_id = document_id.replace("'", "''")
-        table.delete(f"document_id = '{safe_id}'")
-        if not chunks:
-            return
         rows = [self._to_row(chunk, vector) for chunk, vector in zip(chunks, vectors, strict=True)]
-        table.add(rows)
+        with self._write_lock:
+            table = self._table()
+            table.delete(f"document_id = '{safe_id}'")
+            if rows:
+                table.add(rows)
 
     def delete_document(self, document_id: str) -> None:
-        if self.TABLE_NAME not in self.db.list_tables().tables:
-            return
         safe_id = document_id.replace("'", "''")
-        self.db.open_table(self.TABLE_NAME).delete(f"document_id = '{safe_id}'")
+        with self._write_lock:
+            if self.TABLE_NAME in self.db.list_tables().tables:
+                self.db.open_table(self.TABLE_NAME).delete(f"document_id = '{safe_id}'")
+
+    def clear_source(self, source_id: str) -> None:
+        safe_id = source_id.replace("'", "''")
+        with self._write_lock:
+            if self.TABLE_NAME in self.db.list_tables().tables:
+                self.db.open_table(self.TABLE_NAME).delete(f"source_id = '{safe_id}'")
 
     def all_for_source(self, source_id: str) -> list[dict[str, Any]]:
         if self.TABLE_NAME not in self.db.list_tables().tables:

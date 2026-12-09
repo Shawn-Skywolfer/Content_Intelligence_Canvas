@@ -11,10 +11,15 @@ from app.api import knowledge
 
 
 def test_zip_import_keeps_agent_context_and_rejects_traversal(tmp_path, monkeypatch):
+    from app.config import Settings
     from app.repositories.knowledge_manifest import KnowledgeManifestRepository
+    from app.repositories.workspace import WorkspaceRepository
     monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
     manifest = KnowledgeManifestRepository(tmp_path / "app.db")
-    monkeypatch.setattr(knowledge, "get_container", lambda: SimpleNamespace(manifest=manifest))
+    workspace = WorkspaceRepository(tmp_path / "app.db")
+    monkeypatch.setattr(knowledge, "get_container", lambda: SimpleNamespace(
+        manifest=manifest, workspace=workspace, settings=Settings.from_env(),
+    ))
     app = FastAPI(); app.include_router(knowledge.router)
     client = TestClient(app)
     def archive(entries):

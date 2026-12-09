@@ -54,10 +54,22 @@ class ContentWorkflowService:
         self.wiki_reasoning = wiki_reasoning
         self.mcp_search = mcp_search
 
+    def resolve_research_source(self, project: dict[str, Any], source_id: str | None) -> str:
+        manifest = self.retrieval.manifest
+        if not source_id:
+            bound = project.get("source_ids") or []
+            source_id = project.get("default_source_id") or next(iter(bound), None)
+            if not source_id:
+                source_id = next((item["id"] for item in manifest.list_sources() if item["enabled"]), None)
+        source = manifest.get_source(source_id) if source_id else None
+        if not source or not source["enabled"]:
+            raise ValueError("所选知识库不存在或已停用，请重新选择")
+        return source["id"]
+
     def quick_research(
         self,
         project_id: str,
-        source_id: str,
+        source_id: str | None,
         query: str,
         finding_count: int,
         use_llm: bool,
@@ -67,6 +79,7 @@ class ContentWorkflowService:
         if not use_llm:
             raise ValueError("快速研究需要使用大模型，请在设置中配置模型")
         project = self.repository.get_project(project_id) or {}
+        source_id = self.resolve_research_source(project, source_id)
         brief = str(project.get("brief") or "").strip()
         research_input = f"{query}\n\n内容简报（受众、目标和创作要求，不是事实证据）：\n{brief}" if brief else query
         emit(8, "阅读知识全貌", "大模型先阅读 overview.md、domain-map.md，再按问题检查关系资料")
@@ -175,7 +188,7 @@ class ContentWorkflowService:
         upstream = self.repository.upstream_nodes(project_id, node_ids, max_depth=upstream_depth)
         context_nodes = [*nodes, *upstream]
         emit(18, "检索 Wiki", "正在分析选中节点与上游内容")
-        originals = self._wiki_context(instruction, nodes, upstream=upstream, upstream_depth=upstream_depth)
+        originals = self._wiki_context(instruction, nodes, project_id=project_id, upstream=upstream, upstream_depth=upstream_depth)
         emit(30, "回读 Wiki 原文", self._original_progress(originals))
         web_evidence: list[dict[str, Any]] = []
         if web_search:
@@ -270,7 +283,7 @@ class ContentWorkflowService:
         nodes = self._nodes(project_id, node_ids)
         upstream = self.repository.upstream_nodes(project_id, node_ids)
         context_nodes = [*nodes, *upstream]
-        originals = self._wiki_context(title or nodes[0]["title"], nodes, upstream=upstream) if use_llm else []
+        originals = self._wiki_context(title or nodes[0]["title"], nodes, project_id=project_id, upstream=upstream) if use_llm else []
         wiki_evidence = []
         run_id = self.repository.create_run(project_id, "content_concept", title, node_ids)
         project = self.repository.get_project(project_id) or {}
@@ -348,7 +361,8 @@ class ContentWorkflowService:
         emit = progress or (lambda _percent, _phase, _detail: None)
         emit(8, "读取白板上下文", f"已选择 {len(nodes)} 个节点，并继承 {len(upstream)} 个上游节点，正在回读原始 Wiki 词条")
         originals = self._wiki_context(
-            f"{title} {instruction}".strip() or nodes[0]["title"], nodes, upstream=upstream, upstream_depth=upstream_depth,
+            f"{title} {instruction}".strip() or nodes[0]["title"], nodes,
+            project_id=project_id, upstream=upstream, upstream_depth=upstream_depth,
         ) if use_llm else []
         wiki_evidence = []
         emit(22, "回读 Wiki 原文", self._original_progress(originals))
@@ -455,7 +469,7 @@ class ContentWorkflowService:
             raise ValueError("节点已锁定，不能生成或改写")
         upstream = self.repository.upstream_nodes(project_id, [node_id])
         context_nodes = [target, *upstream]
-        originals = self._wiki_context(instruction, [target], upstream=upstream) if use_llm else []
+        originals = self._wiki_context(instruction, [target], project_id=project_id, upstream=upstream) if use_llm else []
         wiki_evidence = []
         run_id = self.repository.create_run(
             project_id, "generate_into_node", instruction, [node_id, *[node["id"] for node in upstream]]
@@ -729,18 +743,26 @@ class ContentWorkflowService:
         return references
 
     def _wiki_context(self, question: str, nodes: list[dict[str, Any]], *,
+                      project_id: str | None = None,
                       upstream: list[dict[str, Any]] | tuple = (), upstream_depth: int = 6) -> list[dict[str, Any]]:
         manifest = self.retrieval.manifest
-        sources = [item for item in manifest.list_sources() if item["enabled"]]
+        enabled_ids = [item["id"] for item in manifest.list_sources() if item["enabled"]]
+        project_id = project_id or (nodes[0]["project_id"] if nodes else "")
+        project = self.repository.get_project(project_id) or {}
+        default_source_id = project.get("default_source_id")
+        bound_ids = project.get("source_ids") or ([default_source_id] if default_source_id else [])
+        source_ids = [source_id for source_id in bound_ids if source_id in enabled_ids]
+        if bound_ids and not source_ids:
+            raise ValueError("项目绑定的知识库已停用或不存在，请在项目顶部重新选择")
         inherited = self._lineage_references(nodes, upstream_depth)
         reader = WikiOriginalReader(manifest, self.chunks)
-        if not sources:
+        if not enabled_ids:
             return reader.read(inherited)
-        preferred = next((node.get("metadata", {}).get("research_source_id") for node in [*nodes, *upstream]
-                          if node.get("metadata", {}).get("research_source_id")), None)
-        source_id = preferred if preferred in {item["id"] for item in sources} else sources[0]["id"]
+        if not bound_ids:
+            preferred = next((node.get("metadata", {}).get("research_source_id") for node in [*nodes, *upstream]
+                              if node.get("metadata", {}).get("research_source_id")), None)
+            source_ids = [preferred if preferred in enabled_ids else enabled_ids[0]]
         # The retrieval planner also needs the source topic when the task is only "润色".
-        project_id = nodes[0]["project_id"] if nodes else ""
         planning = {"instruction": question, "project_brief": self._project_brief(project_id),
                     "nodes": self._planning_nodes(nodes, upstream)}
         planning_budget = active_context_window(self.ai) * 2 // 5
@@ -749,16 +771,23 @@ class ContentWorkflowService:
             planning["nodes"] = self._planning_nodes(nodes, upstream, selected_limit=min(3000, share * 2),
                                                      upstream_limit=min(1200, share))
         planning_question = json.dumps(planning, ensure_ascii=False)
-        try:
-            hits, _ = self.wiki_reasoning.gather(source_id, planning_question, top_k=15, original_query=question)
-        except WikiNoEvidenceError:
-            if not inherited:
-                raise
-            return reader.read(inherited)
+        ranked = []
+        no_evidence = None
+        for source_id in source_ids:
+            try:
+                hits, _ = self.wiki_reasoning.gather(source_id, planning_question, top_k=15, original_query=question)
+            except WikiNoEvidenceError as exc:
+                no_evidence = exc
+                continue
+            ranked.extend((hit, source_id) for hit in hits)
+        ranked.sort(key=lambda pair: pair[0].score, reverse=True)
         additional = [{"chunk_id": hit.chunk_id, "source_id": source_id, "path": hit.source_path,
-                       "title": hit.title, "references": list(hit.original_references)} for hit in hits[:30]]
+                       "title": hit.title, "references": list(hit.original_references)} for hit, source_id in ranked[:30]]
         # De-duplicate files, retaining all source anchors and source-node identities.
-        return reader.read([*inherited, *additional])
+        originals = reader.read([*inherited, *additional], allowed_source_ids=set(source_ids) if bound_ids else None)
+        if not originals:
+            raise no_evidence or WikiNoEvidenceError("Wiki 中没有找到可用材料，请刷新知识源或调整问题")
+        return originals
 
     @staticmethod
     def _planning_nodes(nodes, upstream=(), *, selected_limit=3000, upstream_limit=1200):

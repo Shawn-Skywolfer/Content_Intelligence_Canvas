@@ -16,6 +16,13 @@ class KnowledgeSourceResponse(BaseModel):
     connector_type: str
     root_path: str
     enabled: bool
+    parse_status: str = "pending"
+    parse_error: str = ""
+    article_count: int = 0
+    ai_summary: str = ""
+    ai_domains: list[str] = Field(default_factory=list)
+    parsed_model: str = ""
+    last_parsed_at: str = ""
 
 
 class SearchRequest(BaseModel):

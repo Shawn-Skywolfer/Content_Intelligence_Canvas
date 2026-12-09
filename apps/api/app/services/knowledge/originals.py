@@ -15,7 +15,7 @@ class WikiOriginalReader:
         self._chunk_cache = {}
         self._text_cache = {}
 
-    def read(self, references: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def read(self, references: list[dict[str, Any]], *, allowed_source_ids: set[str] | None = None) -> list[dict[str, Any]]:
         sources = {s["id"]: s for s in self.manifest.list_sources()}
         result: dict[tuple[str, str], dict[str, Any]] = {}
         for ref in references:
@@ -25,6 +25,8 @@ class WikiOriginalReader:
                 self._chunk_cache[chunk_id] = self.chunks.get_chunk(chunk_id)
             chunk = self._chunk_cache.get(chunk_id)
             source_id = str((chunk or {}).get("source_id") or ref.get("source_id") or "")
+            if source_id and allowed_source_ids is not None and source_id not in allowed_source_ids:
+                continue
             path = str((chunk or {}).get("source_path") or ref.get("path") or "")
             if not path and ref.get("optional_candidate"):
                 # Old builds recorded uncited retrieval candidates with no stable path.
@@ -37,7 +39,11 @@ class WikiOriginalReader:
                     raise ValueError(f"Wiki 词条 {path} 的知识源已移除或停用，请恢复知识源后重试")
             else:
                 # Legacy citations have no source ID. Resolve only an unambiguous manifest match.
-                candidates = [s for s in sources.values() if s["enabled"] and path in self.manifest.documents_for_source(s["id"])]
+                candidates = [s for s in sources.values() if s["enabled"]
+                              and (allowed_source_ids is None or s["id"] in allowed_source_ids)
+                              and path in self.manifest.documents_for_source(s["id"])]
+                if not candidates and allowed_source_ids is not None:
+                    continue
                 if len(candidates) != 1:
                     raise ValueError(f"Wiki 词条 {path} 无法唯一定位知识源（{len(candidates)} 个匹配），请重新研究以更新引用")
                 source = candidates[0]

@@ -20,7 +20,15 @@ const API_BASE = resolveApiBase();
 // 统一拼接部署前缀，下载链接也必须经过同一入口。
 export const apiUrl = (path: string) => `${API_BASE}/${path.replace(/^\//, "")}`;
 
-export type Source = { id: string; name: string; connector_type: string; root_path: string; enabled: boolean };
+export type Source = {
+  id: string; name: string; connector_type: string; root_path: string; enabled: boolean;
+  parse_status?: "pending" | "parsing" | "ready" | "failed";
+  parse_error?: string; article_count?: number; ai_summary?: string; ai_domains?: string[];
+  parsed_model?: string; last_parsed_at?: string;
+};
+export type KnowledgePolicy = { admin_managed_knowledge: boolean; server_mode: boolean };
+export type AdminSource = Source & { refresh_job: RefreshJob | null };
+export type WikiBinding = { default_source_id?: string | null; source_ids?: string[] };
 export type RefreshJob = {
   job_id: string; source_id: string; status: "running" | "completed" | "failed";
   phase: string; detail: string; current_path: string; processed: number; total: number;
@@ -39,7 +47,7 @@ export type ChunkDetail = {
   full_text: string; source_path: string; start_line: number; end_line: number; original_references: string[];
   context: Array<{ chunk_id: string; heading_path: string[]; text: string; start_line: number; end_line: number; is_current: boolean }>;
 };
-export type Project = {
+export type Project = WikiBinding & {
   id: string; name: string; idea: string; brief: string; status: string; created_at: string; updated_at: string;
 };
 export type Evidence = {
@@ -238,6 +246,29 @@ export const api = {
   saveGlobalNetwork: (config: GlobalNetworkConfig) => request<GlobalNetworkConfig>("/api/settings/network", { method: "PUT", body: JSON.stringify(config) }),
   testGlobalNetwork: () => request<{ http_status: number | null; reachable: boolean; route?: string; latency_ms: number; message: string }>("/api/settings/network/test", { method: "POST" }),
   health: () => request<{ status: string; phase: string }>("/api/health"),
+  knowledgePolicy: () => request<KnowledgePolicy>("/api/knowledge/policy"),
+  adminKnowledgeSources: (token: string) => request<AdminSource[]>("/api/admin/knowledge-sources", { headers: adminHeaders(token) }),
+  adminKnowledgeSettings: (token: string, managed: boolean) => request<KnowledgePolicy>("/api/admin/knowledge-settings", {
+    method: "PUT", headers: adminHeaders(token), body: JSON.stringify({ admin_managed_knowledge: managed }),
+  }),
+  adminUploadWiki: (token: string, file: File, autoParse: boolean, name?: string, replaceId?: string) => {
+    const params = new URLSearchParams({ auto_parse: String(autoParse) });
+    if (name) params.set("name", name);
+    if (replaceId) params.set("replace_source_id", replaceId);
+    return request<AdminSource>(`/api/admin/knowledge-sources/upload-zip?${params}`, {
+      method: "POST", headers: { ...adminHeaders(token), "Content-Type": "application/zip" }, body: file,
+    });
+  },
+  adminParseWiki: (token: string, id: string) => request<RefreshJob>(`/api/admin/knowledge-sources/${encodeURIComponent(id)}/parse`, {
+    method: "POST", headers: adminHeaders(token),
+  }),
+  adminUpdateWiki: (token: string, id: string, values: Partial<Pick<Source, "name" | "enabled">>) =>
+    request<AdminSource>(`/api/admin/knowledge-sources/${encodeURIComponent(id)}`, {
+      method: "PATCH", headers: adminHeaders(token), body: JSON.stringify(values),
+    }),
+  adminDeleteWiki: (token: string, id: string) => request<void>(`/api/admin/knowledge-sources/${encodeURIComponent(id)}`, {
+    method: "DELETE", headers: adminHeaders(token),
+  }),
   listSources: () => request<Source[]>("/api/knowledge-sources"),
   createSource: (name: string, root_path: string) => request<Source>("/api/knowledge-sources", {
     method: "POST", body: JSON.stringify({ name, root_path }),
@@ -255,8 +286,8 @@ export const api = {
   chunkDetail: (chunkId: string) => request<ChunkDetail>(`/api/knowledge/chunks/${chunkId}`),
 
   listProjects: () => request<Project[]>("/api/projects"),
-  createProject: (idea: string, name = "", brief = "") => request<Project>("/api/projects", {
-    method: "POST", body: JSON.stringify({ idea, name, brief }),
+  createProject: (idea: string, name = "", brief = "", binding?: WikiBinding) => request<Project>("/api/projects", {
+    method: "POST", body: JSON.stringify({ idea, name, brief, ...binding }),
   }),
   updateProject: (projectId: string, values: Partial<Project>) => request<Project>(`/api/projects/${projectId}`, {
     method: "PATCH", body: JSON.stringify(values),
@@ -276,11 +307,11 @@ export const api = {
     method: "POST", body: JSON.stringify({ force }),
   }),
   deleteNode: (projectId: string, nodeId: string) => request<void>(`/api/projects/${projectId}/nodes/${nodeId}`, { method: "DELETE" }),
-  quickResearch: (projectId: string, sourceId: string, query: string, findingCount: number, useLlm: boolean) =>
+  quickResearch: (projectId: string, sourceId: string | undefined, query: string, findingCount: number, useLlm: boolean) =>
     request<{ nodes: CanvasNode[]; run_id: string; used_llm: boolean; message: string }>(`/api/projects/${projectId}/research/quick`, {
       method: "POST", body: JSON.stringify({ source_id: sourceId, query, finding_count: findingCount, use_llm: useLlm }),
     }),
-  startQuickResearch: (projectId: string, sourceId: string, query: string, findingCount: number, useLlm: boolean) =>
+  startQuickResearch: (projectId: string, sourceId: string | undefined, query: string, findingCount: number, useLlm: boolean) =>
     request<ResearchJob>(`/api/projects/${projectId}/research/quick/start`, {
       method: "POST", body: JSON.stringify({ source_id: sourceId, query, finding_count: findingCount, use_llm: useLlm }),
     }),
