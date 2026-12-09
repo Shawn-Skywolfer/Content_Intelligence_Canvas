@@ -4,11 +4,123 @@ import sqlite3
 import time
 import os
 from pathlib import Path
+from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.container import get_container
 from app.main import app
+from app.services.ai.cancellation import current_token
+from app.services.ai.gateway import ModelRequestTimeout
+
+
+def wait_search_job(client, started):
+    path = f"/api/knowledge/search/jobs/{started['job_id']}"
+    deadline = time.monotonic() + 10
+    job = started
+    while job["status"] == "running" and time.monotonic() < deadline:
+        response = client.get(path)
+        assert response.status_code == 200, response.text
+        job = response.json()
+        if job["status"] == "running":
+            time.sleep(.02)
+    assert job["status"] != "running", job
+    return job
+
+
+@pytest.fixture
+def search_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
+    get_container.cache_clear()
+    container = get_container()
+    container.manifest.upsert_source("wiki", "测试 Wiki", str(tmp_path))
+    yield TestClient(app), container
+    get_container.cache_clear()
+
+
+def test_async_search_requires_enabled_source(search_source):
+    client, container = search_source
+    container.manifest.set_source_enabled("wiki", False)
+    for source in ("missing", "wiki"):
+        response = client.post("/api/knowledge/search/start", json={"source_id": source, "query": "测试问题"})
+        assert response.status_code == 404
+    assert client.get("/api/knowledge/search/jobs/missing").status_code == 404
+
+
+def test_async_search_model_failure_is_friendly(search_source, monkeypatch):
+    client, container = search_source
+
+    def timeout(*_args, **_kwargs):
+        raise ModelRequestTimeout("private provider address")
+
+    monkeypatch.setattr(container.ai, "complete_json", timeout)
+    started = client.post("/api/knowledge/search/start", json={"source_id": "wiki", "query": "测试问题"})
+    assert started.status_code == 200
+    failed = wait_search_job(client, started.json())
+    assert failed["status"] == "failed" and failed["result"] is None
+    assert "模型响应超时" in failed["error"] and "private" not in failed["error"]
+
+
+def test_async_search_cancel_reaches_model_token(search_source, monkeypatch):
+    client, container = search_source
+    entered = Event()
+
+    def slow_model(*_args, **_kwargs):
+        token = current_token()
+        assert token is not None
+        entered.set()
+        assert token.event.wait(10)
+        token.check()
+
+    monkeypatch.setattr(container.ai, "complete_json", slow_model)
+    started = client.post("/api/knowledge/search/start", json={"source_id": "wiki", "query": "测试问题"})
+    assert started.status_code == 200
+    assert entered.wait(5)
+    cancelled = client.post(f"/api/knowledge/search/jobs/{started.json()['job_id']}/cancel")
+    assert cancelled.status_code == 200
+    failed = wait_search_job(client, started.json())
+    assert failed["status"] == "failed"
+    assert "取消" in failed["error"] and failed["result"] is None
+
+
+def test_async_search_switches_to_internal_backup_mid_task(search_source, monkeypatch):
+    client, container = search_source
+    container.workspace.set_setting("auto_failover", True)
+    container.workspace.set_setting("protect_internal_data", True)
+    for model, priority in (("primary", 20), ("backup", 10), ("external", 1)):
+        container.workspace.upsert_provider({
+            "id": model, "name": model, "model_name": model, "base_url": f"https://{model}.example/v1",
+            "is_external": model == "external", "extra": {"priority": priority},
+        })
+    calls = []
+
+    def model(system, _prompt, provider):
+        calls.append(provider["id"])
+        if provider["id"] == "primary":
+            raise ModelRequestTimeout("fixture timeout")
+        output = '{"queries":[]}' if system == "plan" else '{"answer":"已生成回答"}'
+        return output, {"provider": provider["name"], "model": provider["model_name"]}
+
+    def gather(*_args, **_kwargs):
+        container.ai.complete_json("plan", "{}")
+        return [], {}
+
+    def answer(*_args, **_kwargs):
+        payload, trace = container.ai.complete_json("answer", "{}")
+        return payload["answer"], [], trace
+
+    monkeypatch.setattr(container.ai, "_complete_for_provider", model)
+    monkeypatch.setattr(container.wiki_reasoning, "gather", gather)
+    monkeypatch.setattr(container.wiki_reasoning, "answer", answer)
+    data = {"source_id": "wiki", "query": "测试问题"}
+    assert client.post("/api/knowledge/search/start?provider_id=external", json=data).status_code == 422
+    started = client.post("/api/knowledge/search/start?provider_id=primary", json=data)
+    assert started.status_code == 200
+    finished = wait_search_job(client, started.json())
+    assert finished["status"] == "completed", finished
+    assert finished["result"]["model_name"] == "backup" and "热切换" in finished["failover_notice"]
+    assert calls == ["primary", "backup", "backup"]
 
 
 def test_complete_local_vertical_slice(tmp_path: Path, monkeypatch) -> None:
@@ -103,23 +215,45 @@ https://example.com/beta
         "根据 Wiki 和白板节点形成的洞察", {"provider": "测试模型", "model": "test-model"}
     ))
 
-    search = client.post(
-        "/api/knowledge/search",
-        json={
-            "source_id": source_id,
-            "query": "Alpha 系统有什么价值",
-            "top_k": 5,
-            "lexical_weight": 1,
-            "semantic_weight": 1,
-            "wikilink_enabled": True,
-            "wikilink_weight": 0.75,
-            "max_per_document": 2,
-        },
-    )
+    search_request = {
+        "source_id": source_id,
+        "query": "Alpha 系统有什么价值",
+        "top_k": 5,
+        "lexical_weight": 1,
+        "semantic_weight": 1,
+        "wikilink_enabled": True,
+        "wikilink_weight": 0.75,
+        "max_per_document": 2,
+    }
+    search = client.post("/api/knowledge/search", json=search_request)
     assert search.status_code == 200
     assert search.json()["hits"]
     assert "模块化设计" in search.json()["answer"]
     assert search.json()["model_name"] == "test-model"
+    planning, release = Event(), Event()
+
+    def slow_wiki_model(system, prompt):
+        assert current_token() is not None
+        planning.set()
+        assert release.wait(10)
+        return wiki_model(system, prompt)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(get_container().ai, "complete_json", slow_wiki_model)
+        start = client.post("/api/knowledge/search/start", json=search_request)
+        assert start.status_code == 200, start.text
+        started = start.json()
+        assert started["status"] == "running"
+        assert started["source_id"] == source_id and started["result"] is None
+        try:
+            assert planning.wait(5)
+            running = client.get(f"/api/knowledge/search/jobs/{started['job_id']}").json()
+            assert running["status"] == "running" and 0 < running["progress"] < 100
+        finally:
+            release.set()
+        finished = wait_search_job(client, started)
+        assert finished["status"] == "completed" and finished["progress"] == 100
+        assert finished["result"] == search.json()
     chunk_id = search.json()["hits"][0]["chunk_id"]
     detail = client.get(f"/api/knowledge/chunks/{chunk_id}")
     assert detail.status_code == 200

@@ -57,6 +57,20 @@ test('CLI validates inputs and applies command-line precedence', () => {
   assert.throws(() => parseOptions(['--dry-run', '--bogus'], {}), /Unknown option/);
 });
 
+test('CLI parses Wiki reuse and the compose word limit', () => {
+  const env = { CIC_LIVE_URL: 'http://localhost' };
+  assert.equal(parseOptions(['--reuse-wiki'], env).reuseWiki, true);
+  assert.equal(parseOptions([], env).wordLimit, 1500);
+  const options = parseOptions(['--existing-source', ' wiki-2026113- ', '--word-limit', '1750'], env);
+  assert.equal(options.reuseWiki, true);
+  assert.equal(options.existingSource, 'wiki-2026113-');
+  assert.equal(options.wordLimit, 1750);
+  assert.throws(() => parseOptions(['--existing-source', ' '], env), /不能为空/);
+  assert.throws(() => parseOptions(['--reuse-wiki', '--model-mode', 'configure'], env), /existing/);
+  assert.throws(() => parseOptions(['--reuse-wiki', '--dry-run'], env), /线上/);
+  assert.throws(() => parseOptions(['--word-limit', '0'], env), /整数/);
+});
+
 const evidence = { chunk_id: 'chunk_1', title: 'Energy', excerpt: 'Use thermal monitoring.', path: 'energy.md', source_id: 'ks_smoke' };
 const baseProvider = {
   id: 'provider_existing', name: 'Existing', base_url: 'http://model.invalid/v1', model_name: 'fixture-existing',
@@ -64,6 +78,8 @@ const baseProvider = {
   timeout_seconds: 60, context_window: 262144, extra: {}, has_api_key: true, has_proxy_password: false,
 };
 const existingSource = { id: 'ks_existing', name: '别的知识源', root_path: '/fixture/existing', enabled: true };
+const reusedSource = { id: 'ks_smoke', name: 'wiki-2026113-fixture', root_path: '/fixture/reused',
+  enabled: true, parse_status: 'ready', ai_summary: '储能安全', article_count: 756 };
 const existingProject = { id: 'pj_existing', name: '别的项目', idea: '资料', brief: '', status: 'active', updated_at: now };
 const researchNode = {
   id: 'node_research', type: 'evidence', title: '热监测研究', body: '应进行热监测。', status: 'candidate',
@@ -87,10 +103,13 @@ const reviewResult = { verdict: 'needs_revision', summary: '补充适用条件',
     original_excerpt: draft.content, suggestion: '补充具体条件' }] };
 
 async function mockServer(t, { failMagic = false, configure = false, browserErrors = false, managedKnowledge = false,
-  managedSettings = false, failStudio = false } = {}) {
+  managedSettings = false, failStudio = false, reuseWiki = false } = {}) {
   const projects = [existingProject], sources = [existingSource], providers = [baseProvider];
+  if (reuseWiki) sources.push(reusedSource);
   const actions = [];
   const errors = [];
+  const searchRequests = [];
+  let searchResult;
   let active = baseProvider.id, refresh, research, magic;
   let studioSaved = false;
   const studio = new Map();
@@ -136,6 +155,11 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
       }
       const path = admin ? incoming.slice('/admin'.length) : incoming;
       const route = req.method + ' ' + path;
+      if (reuseWiki) {
+        assert(!admin && !incoming.startsWith('/analytics/admin/'), 'reuse must not visit the admin API');
+        assert(!route.includes('/refresh') && !route.includes('/upload-zip'), 'reuse must not upload or refresh Wiki');
+        assert(!route.startsWith('DELETE /knowledge-sources') && !route.startsWith('DELETE /providers'), 'reuse must not delete Wiki or model');
+      }
       switch (route) {
         case 'GET /health': return json({ status: 'ok', phase: 'fixture' });
         case 'GET /usage/summary': return json({ total_uses: 0 });
@@ -223,7 +247,23 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           Object.assign(sources.find(source => source.id === 'ks_smoke'),
             { parse_status: 'ready', article_count: 1, ai_summary: '储能安全', refresh_job: refresh });
           return json(refresh);
+        case 'POST /knowledge/search/start':
+          searchRequests.push('start');
+          if (!reuseWiki) return json({ detail: 'Not Found' }, 404);
+          assert.equal(url.searchParams.get('provider_id'), baseProvider.id);
+          assert.equal(data.source_id, reusedSource.id);
+          assert.match(data.query, /储能安全/);
+          searchResult = { query: data.query, answer: '使用热监测。', provider_name: baseProvider.name,
+            model_name: baseProvider.model_name, hits: [{ ...evidence, source_path: evidence.path }] };
+          return json({ job_id: 'search_fixture', status: 'running', progress: 5 });
+        case 'GET /knowledge/search/jobs/search_fixture':
+          searchRequests.push('poll');
+          return searchRequests.length === 2
+            ? json({ job_id: 'search_fixture', status: 'running', progress: 65 })
+            : json({ job_id: 'search_fixture', status: 'completed', progress: 100, result: searchResult });
         case 'POST /knowledge/search':
+          searchRequests.push('sync');
+          assert(!reuseWiki);
           assert.equal(data.source_id, 'ks_smoke');
           assert.match(data.query, /储能安全|自定义/);
           return json({ answer: '使用热监测。', model_name: byId(active).model_name,
@@ -253,6 +293,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           assert.equal(data.source_id, 'ks_smoke');
           assert.equal(data.use_llm, true);
           assert.equal(data.finding_count, 3);
+          if (reuseWiki) assert.equal(data.provider_id, baseProvider.id);
           research = { job_id: 'research_1', status: 'running', progress: 10 };
           return json(research);
         case 'GET /research/jobs/research_1':
@@ -261,6 +302,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'POST /projects/pj_smoke/magic/start':
           assert.deepEqual(data.node_ids, [researchNode.id]);
           assert.equal(data.web_search, false);
+          if (reuseWiki) assert.equal(data.provider_id, baseProvider.id);
           magic = { job_id: 'magic_fixture', node_ids: data.node_ids, request: data, status: 'running', progress: 10,
             attempt: 1, created_at: now, updated_at: now };
           return json(magic);
@@ -281,7 +323,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           assert.equal(data.provider_id, active);
           if (kind !== 'revise') assert.deepEqual(data.source_ids, ['ks_smoke']);
           if (kind === 'compose') {
-            assert(data.de_ai_style && data.audience && data.word_limit === 800 && data.purpose === 'executive_brief');
+            assert(data.de_ai_style && data.audience && data.word_limit === (reuseWiki ? 1750 : 1500) && data.purpose === 'executive_brief');
           }
           if (kind === 'review') {
             assert.equal(data.content, draft.content);
@@ -335,7 +377,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { if (errors.length) t.diagnostic(JSON.stringify(errors)); });
   t.after(() => new Promise(resolve => server.close(resolve)));
-  return { url: `http://127.0.0.1:${server.address().port}${entry}`, actions, errors, projects, sources, providers };
+  return { url: `http://127.0.0.1:${server.address().port}${entry}`, actions, errors, projects, sources, providers, searchRequests };
 }
 
 async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0, skipStudio = true) {
@@ -380,6 +422,7 @@ test('existing model runs the production frontend against a prefixed mock backen
   const files = await readdir(out);
   assert(report.steps.every(step => files.includes(step.screenshot) && Number.isFinite(step.duration_ms)));
   assert.deepEqual(mock.actions, ['delete:project', 'delete:source']);
+  assert.deepEqual(mock.searchRequests, ['start', 'sync']);
   assert.deepEqual(mock.projects, [existingProject]);
   assert.deepEqual(mock.sources, [existingSource]);
   assert.deepEqual(mock.errors, []);
@@ -433,7 +476,7 @@ test('browser errors and business 5xx fail the report even when the workflow pas
 test('administrator-managed knowledge policy stops the run before mutations', async t => {
   const mock = await mockServer(t, { managedKnowledge: true });
   const { report } = await fixtureRun(t, ['--url', mock.url], {}, zip, 1);
-  assert.match(report.steps.find(step => step.status === 'failed').error, /CIC_ADMIN_PASSWORD.*#\/admin/);
+  assert.match(report.steps.find(step => step.status === 'failed').error, /CIC_ADMIN_PASSWORD.*--reuse-wiki/);
   assert.deepEqual(mock.actions, []);
   assert.deepEqual(mock.projects, [existingProject]);
   assert.deepEqual(mock.sources, [existingSource]);
@@ -449,6 +492,21 @@ test('managed admin and Studio browser flow parses Wiki, hands off draft and dow
   assert(report.steps.some(step => step.details?.markdown_downloaded));
   assert.deepEqual(mock.actions, ['admin:login', 'admin:upload', 'studio:compose', 'studio:extract', 'studio:review',
     'studio:revise', 'delete:project', 'delete:source']);
+  assert.deepEqual(mock.errors, []);
+});
+
+test('managed frontstage reuses a ready Wiki without credentials and polls asynchronous search', async t => {
+  const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true, reuseWiki: true });
+  const { report } = await fixtureRun(t, ['--url', mock.url, '--reuse-wiki', '--existing-source', 'wiki-2026113-',
+    '--word-limit', '1750'], {}, Buffer.from('not a ZIP'), 0, false);
+  assert.equal(report.steps.find(step => step.name === '复用就绪 Wiki').details.id, reusedSource.id);
+  assert.equal(report.steps.find(step => step.name === '知识检索与证据溯源').details.job_id, 'search_fixture');
+  assert(report.steps.some(step => step.details?.markdown_downloaded));
+  assert.deepEqual(mock.searchRequests, ['start', 'poll', 'poll']);
+  assert.deepEqual(mock.actions, ['studio:compose', 'studio:extract', 'studio:review', 'studio:revise', 'delete:project']);
+  assert.deepEqual(mock.projects, [existingProject]);
+  assert.deepEqual(mock.sources, [existingSource, reusedSource]);
+  assert.deepEqual(mock.providers, [baseProvider]);
   assert.deepEqual(mock.errors, []);
 });
 

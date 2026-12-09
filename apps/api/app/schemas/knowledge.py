@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -63,6 +63,20 @@ class SearchResponse(BaseModel):
     answer: str
     provider_name: str
     model_name: str
+
+
+class SearchJobResponse(BaseModel):
+    job_id: str
+    source_id: str
+    query: str
+    status: Literal["running", "completed", "failed"]
+    progress: int
+    phase: str
+    detail: str
+    wait_seconds: int = 0
+    error: str | None = None
+    failover_notice: str | None = None
+    result: SearchResponse | None = None
 
 
 class ContextChunkResponse(BaseModel):
