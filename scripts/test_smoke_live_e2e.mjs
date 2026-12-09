@@ -63,7 +63,7 @@ const outputNode = {
 };
 const edge = { id: 'edge_1', source_node_id: researchNode.id, target_node_id: outputNode.id, relation: 'context', metadata: {} };
 
-async function mockServer(t, { failMagic = false, configure = false, browserErrors = false } = {}) {
+async function mockServer(t, { failMagic = false, configure = false, browserErrors = false, managedKnowledge = false } = {}) {
   const projects = [existingProject], sources = [existingSource], providers = [baseProvider];
   const actions = [];
   const errors = [];
@@ -111,6 +111,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'POST /usage/locale':
         case 'POST /usage/track': return json({ ok: true });
         case 'GET /settings/security': return json({ protect_internal_data: true });
+        case 'GET /knowledge/policy': return json({ admin_managed_knowledge: managedKnowledge });
         case 'GET /settings/mcp-search': return browserErrors ? json({ detail: 'fixture 503' }, 503) : json({});
         case 'GET /content-formats': return json([]);
         case 'GET /providers': return json(providers);
@@ -172,6 +173,8 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'POST /projects':
           assert.match(data.name, /^\[AUTOTEST-项目-/);
           assert.match(data.brief, /禁止编造/);
+          assert.equal(data.default_source_id, 'ks_smoke');
+          assert.deepEqual(data.source_ids, ['ks_smoke']);
           projects.push({ ...existingProject, ...data, id: 'pj_smoke' });
           return json(projects.at(-1));
         case 'GET /projects/pj_smoke/runs':
@@ -312,5 +315,15 @@ test('browser errors and business 5xx fail the report even when the workflow pas
   assert(report.issues.some(issue => issue.kind === 'pageerror' && issue.detail === 'fixture pageerror'));
   assert(report.issues.some(issue => issue.kind === 'api.5xx' && issue.detail.includes('/api/settings/mcp-search')));
   assert.deepEqual(mock.actions, ['delete:project', 'delete:source']);
+  assert.deepEqual(mock.errors, []);
+});
+
+test('administrator-managed knowledge policy stops the run before mutations', async t => {
+  const mock = await mockServer(t, { managedKnowledge: true });
+  const { report } = await fixtureRun(t, ['--url', mock.url], {}, zip, 1);
+  assert.match(report.steps.find(step => step.status === 'failed').error, /管理员托管/);
+  assert.deepEqual(mock.actions, []);
+  assert.deepEqual(mock.projects, [existingProject]);
+  assert.deepEqual(mock.sources, [existingSource]);
   assert.deepEqual(mock.errors, []);
 });

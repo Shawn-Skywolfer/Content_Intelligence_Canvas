@@ -383,7 +383,10 @@ async function run(options) {
         assert(result.status === 'ok', `健康检查返回状态 ${result.status}`);
         await visibleText('内容智能工作台');
         await page.getByRole('heading', { name: '项目', ...exact }).waitFor();
-        item.details = { health_status: result.status, api_prefix: new URL(apiBase).pathname };
+        const policy = await api('/api/knowledge/policy', { allow404: true });
+        item.details = { health_status: result.status, api_prefix: new URL(apiBase).pathname,
+          admin_managed_knowledge: policy?.admin_managed_knowledge ?? null };
+        assert(!policy?.admin_managed_knowledge, '当前部署由管理员托管知识库。请使用允许在设置页上传 Wiki 的验收实例');
       });
       await step('后台入口', 'admin', async () => {
         const target = new URL(page.url());
@@ -497,12 +500,17 @@ async function run(options) {
         await field('研究主题').fill(query);
         await field('项目名称（可选）').fill(names.project);
         await field('内容简报').fill(brief);
+        const wikiBinding = page.locator('.hero-create .wiki-binding select');
+        const bindsWiki = await wikiBinding.isVisible();
+        if (bindsWiki) await wikiBinding.selectOption(ids.source);
         const saved = await (await uiResponse('/api/projects', () => {
           attempted.project = true;
           return button('创建项目并开始探索').click();
         })).json();
         assert(saved.id && saved.name === names.project && saved.brief === brief, '项目名称或简报未正确保存');
         ids.project = saved.id;
+        if (bindsWiki) assert(saved.default_source_id === ids.source && saved.source_ids?.length === 1
+          && saved.source_ids[0] === ids.source, '项目未单独绑定本次上传的 Wiki');
         await field('内部知识源').selectOption(ids.source);
         await field('研究发现数量').fill('3');
         attempted.research = true;
