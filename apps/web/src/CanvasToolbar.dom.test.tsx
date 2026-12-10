@@ -26,3 +26,17 @@ it("工具栏四边停靠、方向可独立切换并记住设置，图标操作�
   expect(view.container.querySelector(".canvas-toolbox")?.getAttribute("data-dock")).toBe("right");
   expect(view.getByRole("toolbar").getAttribute("aria-orientation")).toBe("vertical");
 });
+
+it("快捷键帮助显示七项说明，并支持 Escape 和点击外部关闭", () => {
+  const view = render(<CanvasToolbar tools={[]} />);
+  const trigger = view.getByRole("button", { name: "快捷键与操作说明" });
+  fireEvent.click(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(view.getAllByRole("listitem")).toHaveLength(7);
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(trigger);
+  fireEvent.click(trigger);
+  fireEvent.pointerDown(document.body);
+  expect(view.queryByRole("group", { name: "快捷键与操作说明" })).toBeNull();
+});

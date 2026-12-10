@@ -3,8 +3,8 @@ import { setLocale as setTestLocale } from "./i18n";
 resetTestLanguage(() => setTestLocale("zh-CN"));
 // @vitest-environment jsdom
 import { useState } from "react";
-import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import CanvasView from "./CanvasView";
 import { api } from "./api";
 import type { CanvasData, CanvasNode, MagicJob, Project, Source } from "./api";
@@ -15,6 +15,7 @@ class ResizeObserverStub {
   disconnect() {}
 }
 vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.clear(); });
 
 const project: Project = {
   id: "history-project", name: "研究项目", idea: "AIDC 液冷", brief: "", status: "active",
@@ -87,9 +88,12 @@ describe("真实 React Flow 中的研究历史跳转", () => {
     expect(view.queryByText("暂停选中")).toBeNull();
     expect(view.getByLabelText("AI 任务状态").textContent).toContain("正在生成 1");
     view.unmount();
+    poll.mockResolvedValue([{ job_id: "active-job", project_id: project.id, node_ids: [ids[0]], status: "paused", phase: "已暂停", progress: 40, detail: "", created_at: "" }]);
     view = render(<CanvasView {...props} />);
     expect(view.getByRole("button", { name: "展开任务监测" }).getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(view.getByRole("button", { name: "展开任务监测" }));
+    expect(view.queryByText("暂停选中")).toBeNull();
+    fireEvent.click(await view.findByRole("checkbox", { name: "选择任务 active-job" }));
     expect(view.getByText("暂停选中")).toBeTruthy();
     view.unmount(); poll.mockRestore(); localStorage.removeItem("cic.canvas.tasks.collapsed");
   });
@@ -128,7 +132,7 @@ describe("任务日志、删除与视频时长", () => {
       onChange={() => {}} onRefresh={async () => {}} setStatus={() => {}} />);
     try {
       await waitFor(() => expect(poll).toHaveBeenCalledTimes(2), { timeout: 2500 });
-      fireEvent.click(view.getByRole("button", { name: "暂停" }));
+      fireEvent.click(within(view.container.querySelector(".canvas-task")! as HTMLElement).getByRole("button", { name: "暂停" }));
       await view.findByRole("button", { name: "继续" });
       await act(async () => finishPoll([running]));
       expect(view.getByRole("button", { name: "换用该模型并继承上下文继续" })).toBeTruthy();
@@ -143,6 +147,7 @@ describe("任务日志、删除与视频时长", () => {
     const start = vi.spyOn(api, "startMagic").mockResolvedValue({ job_id: "new-task", project_id: project.id, node_ids: [ids[0]], status: "running", progress: 2, phase: "准备", detail: "", created_at: new Date().toISOString() });
     const status = vi.fn();
     const view = render(<CanvasView project={project} canvas={canvas} selectedIds={[ids[0]]} setSelectedIds={() => {}} onChange={() => {}} onRefresh={async () => {}} setStatus={status} />);
+    fireEvent.click(view.getByRole("tab", { name: "AI 共创" }));
     fireEvent.change(view.getByLabelText("新节点类型"), { target: { value: "output" } });
     await waitFor(() => expect(view.getByLabelText("内容输出形态").textContent).toContain("视频脚本"));
     fireEvent.change(view.getByLabelText("内容输出形态"), { target: { value: "video_script" } });
@@ -174,7 +179,7 @@ describe("任务日志、删除与视频时长", () => {
     expect((within(running).getByRole("button", { name: "删除任务" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(within(running).getByRole("button", { name: "查看详情" }));
     const dialog = view.getByRole("dialog", { name: "任务完整详情" });
-    expect(within(dialog).getByText("实时执行 LOG")).toBeTruthy();
+    expect(within(dialog).getByText("实时执行日志")).toBeTruthy();
     expect(within(dialog).getByText("HTTP 200 已连接")).toBeTruthy();
     expect(within(dialog).getByText("正文 120 字符")).toBeTruthy();
     expect(within(dialog).getByText("供应商模型推理输出（实时）")).toBeTruthy();
@@ -188,4 +193,23 @@ describe("任务日志、删除与视频时长", () => {
     expect(view.getByText("任务及其日志已删除，生成的节点和内容资产保留")).toBeTruthy();
     view.unmount(); vi.restoreAllMocks();
   });
+});
+
+it("检查器默认显示详情，多选切换到 AI 共创，返回单选保留当前标签", () => {
+  const props = { project, canvas, setSelectedIds: vi.fn(), onChange: vi.fn(), onRefresh: async () => {}, setStatus: vi.fn() };
+  const view = render(<CanvasView {...props} selectedIds={[canvas.nodes[0].id]} />);
+  const details = view.getByRole("tab", { name: "节点详情" });
+  const ai = view.getByRole("tab", { name: "AI 共创" });
+  expect(details.getAttribute("aria-selected")).toBe("true");
+  expect(view.queryByLabelText("新节点类型")).toBeNull();
+  view.rerender(<CanvasView {...props} selectedIds={canvas.nodes.slice(0, 2).map((node) => node.id)} />);
+  expect(ai.getAttribute("aria-selected")).toBe("true");
+  expect(view.getByLabelText("新节点类型")).toBeTruthy();
+  view.rerender(<CanvasView {...props} selectedIds={[canvas.nodes[0].id]} />);
+  expect(ai.getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(ai, { key: "ArrowLeft" });
+  expect(details.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(details);
+  view.rerender(<CanvasView {...props} selectedIds={[]} />);
+  expect(view.getByText("选择一个节点")).toBeTruthy();
 });

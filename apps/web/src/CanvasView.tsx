@@ -263,7 +263,7 @@ function TaskDetails({ job, nodes, formats, controls, pending, message, onClose,
       }</p>}
       <div className="task-detail-actions">{controls}</div><TaskLogExport jobId={job.job_id} />
       <details className="provider-reasoning-panel"><summary>{t("供应商模型推理输出（实时）")}</summary><InfoTip>{t("仅展示本任务所选模型 API 实际返回的 reasoning_content / reasoning 文本，不生成或推测。此处按最近 200 条日志汇总，本次调用及历次执行的完整内容可导出 LOG。")}</InfoTip>{reasoningEvents.length ? <div className="provider-reasoning-text">{reasoningEvents.map((event, index) => <pre key={index}>{String(event.metrics!.provider_reasoning)}</pre>)}</div> : <p>{t("供应商尚未返回推理文本；未开启思考或不提供此字段的模型仍可正常生成正文。")}</p>}</details>
-      <h3>{t("实时执行 LOG")}</h3><InfoTip>{t("实时记录处理阶段、连接线路、HTTP、接收进度及错误。供应商返回的推理文本也会独立记录。此处显示最近 200 条；导出包含全部日志与历次重试记录。")}</InfoTip>{job.events?.length ? <ol className="task-event-list">{job.events.map((event, index) => <li key={index} className={`task-log-${event.level || "info"}`}><small>{new Date(event.at).toLocaleTimeString(getLocale())}  {t("· 第 {0} 次 ·", event.attempt)} {event.level === "error" ? t("错误") : event.level === "warning" ? t("警告") : t("信息")}</small><strong>{uiMessage(event.phase)}</strong><p>{uiMessage(event.detail)}</p><TaskTelemetry metrics={event.metrics} /></li>)}</ol> : <p>{t("旧版任务没有逐步记录。")}</p>}
+      <h3>{t("实时执行日志")}</h3><InfoTip>{t("实时记录处理阶段、连接线路、HTTP、接收进度及错误。供应商返回的推理文本也会独立记录。此处显示最近 200 条；导出包含全部日志与历次重试记录。")}</InfoTip>{job.events?.length ? <ol className="task-event-list">{job.events.map((event, index) => <li key={index} className={`task-log-${event.level || "info"}`}><small>{new Date(event.at).toLocaleTimeString(getLocale())}  {t("· 第 {0} 次 ·", event.attempt)} {event.level === "error" ? t("错误") : event.level === "warning" ? t("警告") : t("信息")}</small><strong>{uiMessage(event.phase)}</strong><p>{uiMessage(event.detail)}</p><TaskTelemetry metrics={event.metrics} /></li>)}</ol> : <p>{t("旧版任务没有逐步记录。")}</p>}
       <h3>{t("创作要求与输入")}</h3>
       {!job.request?.instruction && <p>{t("旧版任务没有保存原始 Prompt，请补充要求后重新执行。")}</p>}
       <label>{t("正向 Prompt")}<textarea value={instruction} maxLength={1000} disabled={!editable} onChange={(event) => setInstruction(event.target.value)} placeholder={t("输入本任务需要完成的事情")} /></label>
@@ -310,8 +310,25 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   const models = useTaskModels(magicJobs.map((job) => `${job.status}:${job.provider?.id}`).join("|"));
   const [taskDetailId, setTaskDetailId] = useState("");
   const [taskFilter, setTaskFilter] = useState("all");
-  const [tasksCollapsed, setTasksCollapsed] = useState(() => { try { return localStorage.getItem("cic.canvas.tasks.collapsed") === "true"; } catch { return false; } });
-  useEffect(() => { try { localStorage.setItem("cic.canvas.tasks.collapsed", String(tasksCollapsed)); } catch { /* 当前页面仍可使用 */ } }, [tasksCollapsed]);
+  const [tasksCollapsed, setTasksCollapsed] = useState(() => {
+    try { return localStorage.getItem("cic.canvas.tasks.collapsed") !== "false"; }
+    catch { return true; }
+  });
+  const runningTasks = magicJobs.filter((job) => job.status === "running");
+  const hasRunningTasks = runningTasks.length > 0;
+  useEffect(() => {
+    if (hasRunningTasks) setTasksCollapsed(false);
+  }, [hasRunningTasks]);
+  function toggleTaskMonitor() {
+    const collapsed = !tasksCollapsed;
+    setTasksCollapsed(collapsed);
+    try { localStorage.setItem("cic.canvas.tasks.collapsed", String(collapsed)); } catch { /* 当前页面仍可使用 */ }
+  }
+  const [inspectorTab, setInspectorTab] = useState<"details" | "ai">("details");
+  const selectedCount = canvas?.nodes.filter((node) => selectedIds.includes(node.id)).length ?? 0;
+  useEffect(() => {
+    if (selectedCount >= 2) setInspectorTab("ai");
+  }, [selectedCount]);
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [taskMessage, setTaskMessage] = useState("");
   const [taskOperations, setTaskOperations] = useState<string[]>([]);
@@ -643,7 +660,7 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
-      if (target?.closest("input,textarea,select,[contenteditable='true']")) return;
+      if (target?.closest("input,textarea,select,[contenteditable='true'],[role='tablist'],.canvas-task-monitor,.canvas-toolbar-popover")) return;
       const command = event.ctrlKey || event.metaKey;
       if (command && event.key.toLowerCase() === "z") { event.preventDefault(); event.shiftKey ? redo() : undo(); return; }
       if (command && event.key.toLowerCase() === "y") { event.preventDefault(); redo(); return; }
@@ -910,7 +927,6 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   return <div className="canvas-page">
     <PageHeader title={activeProject.name} actions={sources && onProjectChanged && <CanvasWikiBinding
       key={activeProject.id} project={activeProject} sources={sources} onChanged={onProjectChanged} setStatus={setStatus} />} />
-    <div className="canvas-shortcuts"><span>{t("卡片显示模型摘要，点击展开全文")}</span><span>{t("双击正文编辑 Markdown")}</span><span>{t("四向端口拖出有向连线")}</span><span>{t("框选或 Ctrl 多选")}</span><span>{t("Ctrl+Z 撤回")}</span><span>{t("Delete 删除")}</span><span>{t("N 新建节点")}</span></div>
     <div className="canvas-workspace flow-workspace">
       <section className={`board-wrap${panningRight ? " panning-right" : ""}`} ref={boardElementRef}
         onPointerDownCapture={startRightPan} onPointerMoveCapture={moveBoardPointer}
@@ -956,13 +972,63 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
           <MiniMap pannable zoomable nodeColor={miniMapNodeColor} />
           <Controls showInteractive={false} />
         </ReactFlow>
+        <section className={`canvas-task-monitor${tasksCollapsed ? " collapsed" : ""}`} aria-label={t("AI 任务状态")}>
+          <div className="task-manager-heading"><strong>{t("AI 任务监测 · 正在生成")} {runningTasks.length}  {t("个任务")}</strong><span>{t("暂停")} {magicJobs.filter((job) => job.status === "paused").length}  {t("· 失败")} {magicJobs.filter((job) => job.status === "failed").length}  {t("· 共")} {magicJobs.length}  {t("项")}</span><button type="button" className="task-monitor-toggle" aria-expanded={!tasksCollapsed} aria-controls="canvas-task-details" onClick={toggleTaskMonitor}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d={tasksCollapsed ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} /></svg>{tasksCollapsed ? t("展开任务监测") : t("折叠任务监测")}</button></div>
+          {!tasksCollapsed && <div id="canvas-task-details" className="task-monitor-details">
+          {defaultModel && <p className="task-default-model">{t("后续任务默认模型：")}{defaultModel.display_name}</p>}
+          <div className="task-manager-toolbar">
+              <div className="segmented-control task-status-filter" role="group" aria-label={t("任务状态")}>
+                {[["all", "全部任务"], ...Object.entries(TASK_STATUS)].map(([value, label]) => <button type="button" key={value} aria-pressed={taskFilter === value} onClick={() => setTaskFilter(value)}>{t(label)}</button>)}
+              </div>
+              {!!selectedTaskIds.length && <div className="task-batch-actions">
+                <span>{t("已选")} {selectedTaskIds.length} {t("项")}</span>
+                <button className="secondary" onClick={() => void batchTaskAction("pause")}>{t("暂停选中")}</button><button className="secondary" onClick={() => void batchTaskAction("resume")}>{t("继续 / 重试选中")}</button><button className="secondary danger" onClick={() => void batchTaskAction("cancel")}>{t("取消选中")}</button><button className="secondary danger" onClick={() => void batchTaskAction("delete")}>{t("删除已停止的选中任务")}</button>
+              </div>}
+            </div>
+          {taskMessage && <p className="task-manager-message" role="status">{uiMessage(taskMessage)}</p>}
+          <div className="canvas-task-list">{magicJobs.filter((job) => taskFilter === "all" || job.status === taskFilter).map((job) => <article className={`canvas-task ${job.status}`} key={job.job_id}>
+            <div className="task-row-title"><input type="checkbox" aria-label={t("选择任务 {0}", job.job_id)} checked={selectedTaskIds.includes(job.job_id)} onChange={(event) => setSelectedTaskIds((current) => event.target.checked ? [...current, job.job_id] : current.filter((id) => id !== job.job_id))} /><button data-usage-action="open_task" className="task-open" onClick={() => { setTaskMessage(""); setTaskDetailId(job.job_id); }}>{job.node_ids.map((id) => board.nodes.find((node) => node.id === id)?.title || t("节点已删除")).join("、")}</button><span>{TASK_STATUS[job.status]} · {job.progress}%</span></div>
+            <p>{uiMessage(job.phase)} · {uiMessage(job.detail)}</p>
+            <small>{t("已用")} {Math.max(0, Math.floor(((job.status === "running" ? Date.now() : new Date(job.updated_at || job.created_at).getTime()) - new Date(job.created_at).getTime()) / 1000)) || 0}  {t("秒 · 第")} {job.attempt || 1}  {t("次执行")}</small>
+            <TaskTelemetry metrics={[...(job.events || [])].reverse().find((event) => event.attempt === (job.attempt || 1) && event.metrics && Object.keys(event.metrics).length)?.metrics} />
+            <small>{job.provider?.name || t("旧版未记录模型")} · {job.provider?.model_name || ""} · {NETWORK_LABELS[job.provider?.network_mode || ""] || ""}</small>
+            {job.error && <small className="task-error">{uiMessage(job.error)}</small>}
+            {modelActivity(job).notice && modelActivity(job).notice !== job.detail && <p>{modelActivity(job).notice}</p>}
+            {job.status === "running" && <ModelWait seconds={modelActivity(job).wait} canPause />}
+            {(["failed", "paused"].includes(job.status) || (job.status === "running" && modelActivity(job).notice)) &&
+              <ResumeWithModel models={models} current={job.provider?.id} pending={taskOperations.includes(job.job_id)}
+                onResume={(id) => void taskAction(job.job_id, "resume", { provider_id: id })} />}
+            <div className="task-row-actions">{taskControls(job)}</div>
+            <div className="canvas-task-track"><i style={{ width: `${job.progress}%` }} /></div>
+          </article>)}</div>
+          {!magicJobs.length && <span>{t("暂无生成任务")}</span>}
+          </div>}
+        </section>
       </section>
-      <aside className="inspector"><div className="inspector-content">{primary ? <>
-        <div className="inspector-title"><div><small>{NODE_LABELS[primary.type] ?? primary.type}</small><h2>{t("节点详情")}</h2></div><button className="icon-button danger" disabled={primary.locked} onClick={deleteSelection}>{t("删除")}</button></div>
+      <aside className="inspector">
+        <div className="inspector-tabs">
+          <div role="tablist" aria-label={t("节点检查器")} className="segmented-control">
+            {([["details", "节点详情"], ["ai", "AI 共创"]] as const).map(([tab, label]) => <button
+              type="button" role="tab" key={tab} id={"inspector-tab-" + tab}
+              aria-controls={"inspector-panel-" + tab} aria-selected={inspectorTab === tab}
+              tabIndex={inspectorTab === tab ? 0 : -1}
+              onClick={() => setInspectorTab(tab)}
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const next = event.key === "Home" ? "details" : event.key === "End" ? "ai" : tab === "details" ? "ai" : "details";
+                setInspectorTab(next);
+                document.getElementById("inspector-tab-" + next)?.focus();
+              }}
+            >{t(label)}</button>)}
+          </div>
+        </div>
+        <div className="inspector-content" role="tabpanel" id="inspector-panel-details" aria-labelledby="inspector-tab-details" hidden={inspectorTab !== "details"}>{inspectorTab === "details" && (primary ? <>
+        <div className="inspector-title"><h2>{NODE_LABELS[primary.type] ?? primary.type}</h2><button className="icon-button danger" disabled={primary.locked} onClick={deleteSelection}>{t("删除")}</button></div>
         <label>{t("标题")}<input disabled={primary.locked} value={primary.title} onChange={(event) => updateLocal(primary.id, { title: event.target.value })} /></label>
         <label>{t("正文")}<textarea disabled={primary.locked} value={primary.body} onChange={(event) => updateLocal(primary.id, { body: event.target.value })} /></label>
         {primary.type !== "frame" && !!primary.body && <div className="node-summary-inspector"><strong>{t("卡片模型摘要")}</strong><p>{primary.summary || (summaryInFlight === primary.id ? t("正在生成摘要…") : t("尚未生成摘要"))}</p><button className="secondary" disabled={!!summaryInFlight} onClick={() => { summaryBlockedRef.current = false; void generateSummary(primary, true); }}>{summaryInFlight === primary.id ? t("生成中…") : t("重新生成摘要")}</button></div>}
-        {Array.isArray(primary.metadata?.source_node_ids) && <div className="source-panel"><strong>{t("加工来源")}</strong><p>{t("由")} {(primary.metadata.source_node_titles as string[] | undefined)?.join("、") || (primary.metadata.source_node_ids as string[]).join("、")}  {t("联合加工生成")}</p><small>{t("来源节点 ID：")}{(primary.metadata.source_node_ids as string[]).join("、")}</small>{Array.isArray(primary.metadata.inherited_upstream_ids) && primary.metadata.inherited_upstream_ids.length > 0 && <p>{t("额外继承")} {(primary.metadata.inherited_upstream_ids as string[]).length}  {t("个上游节点")}</p>}</div>}
+        {Array.isArray(primary.metadata?.source_node_ids) && <div className="source-panel"><strong>{t("加工来源")}</strong><p>{t("由")} {(primary.metadata.source_node_titles as string[] | undefined)?.join("、") || t("未记录")}  {t("联合加工生成")}</p><details><summary>{t("来源节点 ID")}</summary><small>{(primary.metadata.source_node_ids as string[]).join("、")}</small></details>{Array.isArray(primary.metadata.inherited_upstream_ids) && primary.metadata.inherited_upstream_ids.length > 0 && <p>{t("额外继承")} {(primary.metadata.inherited_upstream_ids as string[]).length}  {t("个上游节点")}</p>}</div>}
         {primary.type === "frame" && Array.isArray(primary.metadata.member_ids) && <div className="source-panel"><strong>{t("分组成员")}</strong><p>{t("包含")} {(primary.metadata.member_ids as string[]).length}  {t("个节点；输入处理要求可生成新的下游节点。")}</p></div>}
         <label>{t("状态")}<select disabled={primary.locked} value={primary.status} onChange={(event) => updateLocal(primary.id, { status: event.target.value })}><option value="exploring">{t("探索中")}</option><option value="candidate">{t("候选")}</option><option value="approved">{t("已批准")}</option></select></label>
         <label className="switch-row"><span><strong>{t("锁定节点")}</strong><small>{t("锁定后不能修改内容或删除")}</small></span><input type="checkbox" checked={primary.locked} onChange={(event) => updateLocal(primary.id, { locked: event.target.checked, status: event.target.checked ? "locked" : primary.status === "locked" ? "candidate" : primary.status })} /></label>
@@ -970,9 +1036,10 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
         {primary.type === "output" && <details className="source-panel"><summary>{t("查看生成形态与 Prompt")}</summary><p>{t("输出形态：")}{String(primary.metadata?.format_name || primary.metadata?.format || t("未记录"))}</p><p>{t("正向要求：")}{String(primary.metadata?.instruction || t("未单独填写"))}</p><p>{t("负向要求：")}{String(primary.metadata?.negative_prompt || t("未单独填写"))}</p><p>{t("形态默认要求：")}{String(primary.metadata?.format_positive_prompt || t("未记录"))}</p><p>{t("形态避免事项：")}{String(primary.metadata?.format_negative_prompt || t("未记录"))}</p></details>}
         {!!primary.metadata?.evidence?.length && <div className="evidence-panel"><h3>{t("证据")}</h3>{primary.metadata.evidence.map((item, index) => <WikiEvidence key={`${primary.id}-${item.chunk_id}-${index}`} item={item} sourceId={typeof primary.metadata.research_source_id === "string" ? primary.metadata.research_source_id : undefined} />)}</div>}
         {Array.isArray(primary.metadata?.web_sources) && primary.metadata.web_sources.length > 0 && <div className="evidence-panel"><h3>{t("网络资料")}</h3>{(primary.metadata.web_sources as Array<{ title: string; url: string; excerpt: string; content?: string; content_chars?: number }>).map((item, index) => <details key={`${item.url}-${index}`}><summary>{item.title || item.url}</summary><small>{item.content_chars ? t("用于模型上下文的正文：{0} 字符", item.content_chars) : t("网络资料摘录")}</small><Markdown>{item.content || item.excerpt}</Markdown>{item.url && <a href={item.url} target="_blank" rel="noreferrer">{t("查看来源")}</a>}</details>)}</div>}
-      </> : <div className="inspector-empty"><strong>{selected.length > 1 ? t("已选择 {0} 个节点", selected.length) : selectedEdgeIds.length ? t("已选择 {0} 条连接", selectedEdgeIds.length) : t("选择一个节点")}</strong><p>{selected.length > 1 ? t("可以将多个节点综合为一个新的下游节点。") : t("从任一节点的上下左右端口拖到另一个节点，即可创建有向连接。")}</p></div>}</div>
-        {!!selectedIds.length && <section className="ai-copilot">
-          <div className="ai-copilot-head"><div><small>{t("AI 共创")}</small><h3>{selectedIds.length === 1 && primary?.type !== "frame" ? t("由当前节点生成下游") : t("综合多个节点")}</h3></div><span>{selectedIds.length}  {t("个选中节点")}</span></div>
+      </> : <div className="inspector-empty"><strong>{selected.length > 1 ? t("已选择 {0} 个节点", selected.length) : selectedEdgeIds.length ? t("已选择 {0} 条连接", selectedEdgeIds.length) : t("选择一个节点")}</strong><p>{selected.length > 1 ? t("可以将多个节点综合为一个新的下游节点。") : t("从任一节点的上下左右端口拖到另一个节点，即可创建有向连接。")}</p></div>)}</div>
+        <div className="inspector-content" role="tabpanel" id="inspector-panel-ai" aria-labelledby="inspector-tab-ai" hidden={inspectorTab !== "ai"}>
+        {inspectorTab === "ai" && (selected.length ? <section className="ai-copilot">
+          <div className="ai-copilot-head"><h3>{selected.length === 1 && primary?.type !== "frame" ? t("由当前节点生成下游") : t("综合多个节点")}</h3><span>{selected.length} {t("个选中节点")}</span></div>
           <label>{t("可继承的上游节点层级")}<select value={upstreamDepth} onChange={(event) => updateDraft({ depth: Number(event.target.value) })}><option value={0}>{t("不继承")}</option><option value={1}>{t("仅上游一层")}</option><option value={2}>{t("上游两层")}</option><option value={3}>{t("上游三层")}</option><option value={6}>{t("上游六层（默认）")}</option><option value={12}>{t("上游十二层")}</option></select></label>
           <div className="context-count">{inheritedIds.length ? t("当前选中的层级将继承 {0} 个上游节点。", inheritedIds.length) : t("当前层级没有可继承的上游节点。")} <InfoTip>{t("将回读这些节点引用的完整 Wiki 词条。内容简报始终作为默认创作约束；如需例外，请在本次要求中明确说明。原节点保留，结果进入新的下游节点。")}</InfoTip></div>
           {!!primary && Array.isArray(primary.metadata.ai_prompt_history) && <details className="evidence-panel"><summary>{t("此节点提交过的 AI Prompt")}</summary>{(primary.metadata.ai_prompt_history as Array<Record<string, unknown>>).map((item, index) => <div key={index}><strong>{NODE_LABELS[String(item.output_type)] || String(item.output_type || "")} · {String(item.at || "")}</strong><p style={{ whiteSpace: "pre-wrap" }}>{String(item.instruction || "")}</p>{Boolean(item.negative_prompt) && <p>{t("负向 Prompt：")}{String(item.negative_prompt)}</p>}</div>)}</details>}
@@ -987,33 +1054,10 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
             <ModelWait seconds={modelActivity(job).wait} canPause />
           </div>)}
           <button className="primary ai-run" disabled={submittingMagic || (magicType === "output" ? !contentFormat : !magic.trim()) || magicJobs.some((job) => job.status === "running" && job.node_ids.length === selectedIds.length && job.node_ids.every((id) => selectedIds.includes(id)))} onClick={runMagic}>{submittingMagic ? t("正在提交…") : magicType === "output" ? t("生成内容输出节点") : t("AI 加工并生成下游节点")}</button>
-        </section>}
+        </section> : <div className="inspector-empty"><strong>{t("选择一个或多个节点")}</strong><p>{t("使用选中的节点生成新的下游节点。")}</p></div>)}
+        </div>
       </aside>
     </div>
-    <section className={`canvas-task-monitor${tasksCollapsed ? " collapsed" : ""}`} aria-label={t("AI 任务状态")}>
-      <div className="task-manager-heading"><strong>{t("AI 任务监测 · 正在生成")} {magicJobs.filter((job) => job.status === "running").length}  {t("个任务")}</strong><span>{t("暂停")} {magicJobs.filter((job) => job.status === "paused").length}  {t("· 失败")} {magicJobs.filter((job) => job.status === "failed").length}  {t("· 共")} {magicJobs.length}  {t("项")}</span><button type="button" className="task-monitor-toggle" aria-expanded={!tasksCollapsed} aria-controls="canvas-task-details" onClick={() => setTasksCollapsed((value) => !value)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d={tasksCollapsed ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} /></svg>{tasksCollapsed ? t("展开任务监测") : t("折叠任务监测")}</button></div>
-      {!tasksCollapsed && <div id="canvas-task-details">
-      {defaultModel && <p className="task-default-model">{t("后续任务默认模型：")}{defaultModel.display_name}</p>}
-      <div className="task-manager-toolbar"><label>{t("任务状态")}<select value={taskFilter} onChange={(event) => setTaskFilter(event.target.value)}><option value="all">{t("全部任务")}</option>{Object.entries(TASK_STATUS).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label><span>{t("已选")} {selectedTaskIds.length}  {t("项")}</span><button className="secondary" onClick={() => void batchTaskAction("pause")}>{t("暂停选中")}</button><button className="secondary" onClick={() => void batchTaskAction("resume")}>{t("继续 / 重试选中")}</button><button className="secondary danger" onClick={() => void batchTaskAction("cancel")}>{t("取消选中")}</button><button className="secondary danger" onClick={() => void batchTaskAction("delete")}>{t("删除已停止的选中任务")}</button></div>
-      {taskMessage && <p className="task-manager-message" role="status">{uiMessage(taskMessage)}</p>}
-      <div className="canvas-task-list">{magicJobs.filter((job) => taskFilter === "all" || job.status === taskFilter).map((job) => <article className={`canvas-task ${job.status}`} key={job.job_id}>
-        <div className="task-row-title"><input type="checkbox" aria-label={t("选择任务 {0}", job.job_id)} checked={selectedTaskIds.includes(job.job_id)} onChange={(event) => setSelectedTaskIds((current) => event.target.checked ? [...current, job.job_id] : current.filter((id) => id !== job.job_id))} /><button data-usage-action="open_task" className="task-open" onClick={() => { setTaskMessage(""); setTaskDetailId(job.job_id); }}>{job.node_ids.map((id) => board.nodes.find((node) => node.id === id)?.title || t("节点已删除")).join("、")}</button><span>{TASK_STATUS[job.status]} · {job.progress}%</span></div>
-        <p>{uiMessage(job.phase)} · {uiMessage(job.detail)}</p>
-        <small>{t("已用")} {Math.max(0, Math.floor(((job.status === "running" ? Date.now() : new Date(job.updated_at || job.created_at).getTime()) - new Date(job.created_at).getTime()) / 1000)) || 0}  {t("秒 · 第")} {job.attempt || 1}  {t("次执行")}</small>
-        <TaskTelemetry metrics={[...(job.events || [])].reverse().find((event) => event.attempt === (job.attempt || 1) && event.metrics && Object.keys(event.metrics).length)?.metrics} />
-        <small>{job.provider?.name || t("旧版未记录模型")} · {job.provider?.model_name || ""} · {NETWORK_LABELS[job.provider?.network_mode || ""] || ""}</small>
-        {job.error && <small className="task-error">{uiMessage(job.error)}</small>}
-        {modelActivity(job).notice && modelActivity(job).notice !== job.detail && <p>{modelActivity(job).notice}</p>}
-        {job.status === "running" && <ModelWait seconds={modelActivity(job).wait} canPause />}
-        {(["failed", "paused"].includes(job.status) || (job.status === "running" && modelActivity(job).notice)) &&
-          <ResumeWithModel models={models} current={job.provider?.id} pending={taskOperations.includes(job.job_id)}
-            onResume={(id) => void taskAction(job.job_id, "resume", { provider_id: id })} />}
-        <div className="task-row-actions">{taskControls(job)}</div>
-        <div className="canvas-task-track"><i style={{ width: `${job.progress}%` }} /></div>
-      </article>)}</div>
-      {!magicJobs.length && <span>{t("暂无生成任务")}</span>}
-      </div>}
-    </section>
     {taskDetailId && (() => { const job = magicJobs.find((item) => item.job_id === taskDetailId); return job ? <TaskDetails key={job.job_id} job={job} nodes={board.nodes} formats={contentFormats} controls={taskControls(job)} pending={taskOperations.includes(job.job_id)} message={uiMessage(taskMessage)} onClose={() => setTaskDetailId("")} onResume={(values) => void taskAction(job.job_id, "resume", values)} /> : null; })()}
     {expandedNodeId && (() => {
       const expanded = board.nodes.find((node) => node.id === expandedNodeId);

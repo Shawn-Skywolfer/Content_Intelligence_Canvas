@@ -374,6 +374,8 @@ export async function run(options, { afterVideo } = {}) {
   }
 
   async function startMagic(input, instruction, { video = false, providerId } = {}) {
+    const aiTab = page.getByRole('tab', { name: 'AI 共创', ...exact });
+    if (await aiTab.getAttribute('aria-selected') !== 'true') await aiTab.click();
     const copilot = page.locator('.ai-copilot');
     const select = name => copilot.locator('label').filter({ hasText: name }).locator('select');
     await select('新节点类型').selectOption(video ? 'output' : 'insight');
@@ -432,6 +434,7 @@ export async function run(options, { afterVideo } = {}) {
     await canvasNode(node.id).waitFor({ state: 'attached' });
     await (await magicTask(job)).getByRole('button', { name: '定位结果', ...exact }).click();
     const inspector = page.locator('.inspector');
+    await inspector.getByRole('tab', { name: '节点详情', ...exact }).click();
     const body = inspector.locator('.inspector-content label').filter({ hasText: /^正文/ }).locator('textarea');
     assert.equal(await body.inputValue(), persisted.body, '节点检查器未显示本次生成的正文');
     await inspector.getByRole('heading', { name: '证据', ...exact }).waitFor();
@@ -546,7 +549,7 @@ export async function run(options, { afterVideo } = {}) {
         apiBase = origin + pathname.slice(0, -'/api/health'.length);
         const result = await response.json();
         assert(result.status === 'ok', `健康检查返回状态 ${result.status}`);
-        await visibleText('内容智能工作台');
+        await page.locator('.brand strong').filter({ hasText: '内容智能工作台' }).waitFor();
         await page.getByRole('heading', { name: '项目', ...exact }).waitFor();
         [systemPolicy, knowledgePolicy] = await Promise.all([
           api('/api/system/policy', { allow404: true }), api('/api/knowledge/policy', { allow404: true }),
@@ -595,7 +598,7 @@ export async function run(options, { afterVideo } = {}) {
       } else await step('默认模型短文本实测', 'model', async item => {
         if (!adminToken) {
           await page.evaluate(() => { window.location.hash = ''; });
-          await visibleText('内容智能工作台');
+          await page.locator('.brand strong').filter({ hasText: '内容智能工作台' }).waitFor();
           await button('设置').click();
         }
         const active = await api(settingsPath('/providers/active'));
@@ -695,7 +698,7 @@ export async function run(options, { afterVideo } = {}) {
           item.details = { id: parsed.id, article_count: parsed.article_count, parse_status: parsed.parse_status, summary_verified: true };
           query ||= `围绕此领域概述「${parsed.ai_summary.trim().slice(0, 160)}」，说明一项关键技术及其适用条件，并引用原始词条。`;
           await button('返回工作台').click();
-          await visibleText('内容智能工作台');
+          await page.locator('.brand strong').filter({ hasText: '内容智能工作台' }).waitFor();
           if (systemPolicy?.admin_managed_settings) {
             await page.locator('.sidebar').getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
           }

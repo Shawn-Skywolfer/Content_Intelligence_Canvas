@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '..');
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-browser-'));
 const prefix = '/ContentIntelligenceCanvas';
 const staticPrefix = `/static${prefix}`;
-const dist = path.join(root, 'apps/web/dist');
+const dist = path.resolve(process.env.CIC_WEB_DIST || path.join(root, 'apps/web/dist'));
 let child, gateway, browser;
 const errors=[], requests=[], failedResponses=[];
 (async () => {
@@ -64,7 +64,7 @@ const errors=[], requests=[], failedResponses=[];
     await page.goto(origin+entry);
     await page.locator('.project-card-main').filter({hasText:'云端前缀验收'}).first().waitFor();
     await page.locator('.sidebar-usage-badge').waitFor();
-    await page.waitForFunction(()=>!document.querySelector('.sidebar-usage-badge')?.textContent?.includes('—'));
+    await page.waitForFunction(()=>!document.querySelector('.sidebar-usage-badge')?.textContent?.trim().endsWith('-'));
   }
   await page.locator('.project-card-main').filter({hasText:'云端前缀验收'}).first().click();
   await page.locator('.react-flow__node').first().waitFor();

@@ -49,6 +49,10 @@ const canvas: CanvasData = {
   edges: [{ id: "e1", source_node_id: "idea", target_node_id: "brief", relation: "context", metadata: {} }],
 };
 
+async function selectAI(renderer: ReactTestRenderer) {
+  await act(async () => { renderer.root.findByProps({ id: "inspector-tab-ai", role: "tab" }).props.onClick(); });
+}
+
 describe("白板进入与节点编辑", () => {
   beforeEach(() => { vi.spyOn(api, "listMagicJobs").mockResolvedValue([]); });
   it("分组内右键拖动画布，锁定分组保持底层，且拖动结束才保存视口", async () => {
@@ -103,6 +107,9 @@ describe("白板进入与节点编辑", () => {
     const resume = vi.spyOn(api, "resumeMagicJob").mockResolvedValue({ ...jobs[0], status: "running" });
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CanvasView, { project, canvas, selectedIds: [], setSelectedIds: vi.fn(), onChange: vi.fn(), onRefresh: async () => {}, setStatus: vi.fn() })); });
+    const toggle = renderer.root.findByProps({ className: "task-monitor-toggle" });
+    expect(toggle.props["aria-expanded"]).toBe(false);
+    await act(async () => { toggle.props.onClick(); });
     expect(renderer.root.findAllByType("article").filter((item) => item.props.className?.includes("canvas-task"))).toHaveLength(8);
     await act(async () => { renderer.root.findAllByProps({ children: "查看详情" })[0].props.onClick(); });
     const dialog = renderer.root.findByProps({ "aria-label": "任务完整详情" });
@@ -120,6 +127,7 @@ describe("白板进入与节点编辑", () => {
     vi.spyOn(api, "saveCanvas").mockResolvedValue(canvas);
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CanvasView, { project, canvas, selectedIds: ["idea"], setSelectedIds: vi.fn(), onChange: vi.fn(), onRefresh: async () => {}, setStatus: vi.fn() })); });
+    await selectAI(renderer);
     const selector = renderer.root.findAllByType("select").find((item) => item.findAllByProps({ value: "output" }).length)!;
     await act(async () => { selector.props.onChange({ target: { value: type } }); });
     const web = renderer.root.findAllByType("label").find((item) => item.children.some((child) => typeof child === "string" && child.includes("检索网络资料")))!.findByType("input");
@@ -136,6 +144,7 @@ describe("白板进入与节点编辑", () => {
     const props = { project, canvas, setSelectedIds: vi.fn(), onChange: vi.fn(), onRefresh: async () => {}, setStatus: vi.fn() };
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CanvasView, { ...props, selectedIds: ["idea"] })); });
+    await selectAI(renderer);
     const prompt = () => renderer.root.findAllByType("textarea").find((item) => item.props.placeholder?.includes("结合上游证据"));
     await act(async () => { prompt()!.props.onChange({ target: { value: "只属于想法节点的草稿" } }); });
     await act(async () => { renderer.update(createElement(CanvasView, { ...props, selectedIds: ["brief"] })); });
@@ -156,6 +165,7 @@ describe("白板进入与节点编辑", () => {
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CanvasView, { project, canvas, selectedIds: ["brief"], setSelectedIds: vi.fn(), onChange: vi.fn(), onRefresh: async () => {}, setStatus: vi.fn() })); });
     expect(renderer.root.findByProps({ "aria-label": "AI 任务状态" }).findAllByType("strong")[0].children.join("")).toContain("正在生成 1");
+    await selectAI(renderer);
     const prompt = renderer.root.findAllByType("textarea").find((item) => item.props.placeholder?.includes("结合上游证据"));
     await act(async () => { prompt!.props.onChange({ target: { value: "整理简报中的新洞察" } }); });
     const button = renderer.root.findByProps({ children: "AI 加工并生成下游节点" });
@@ -172,6 +182,7 @@ describe("白板进入与节点编辑", () => {
     vi.spyOn(api, "saveCanvas").mockResolvedValue(canvas);
     let renderer!: ReactTestRenderer;
     await act(async () => { renderer = create(createElement(CanvasView, { project, canvas, selectedIds: ["idea"], setSelectedIds: vi.fn(), onChange: vi.fn(), onRefresh: async () => {}, setStatus: vi.fn() })); });
+    await selectAI(renderer);
     const selector = renderer.root.findAllByType("select").find((item) => item.findAllByProps({ value: "output" }).length);
     expect(selector).toBeDefined();
     await act(async () => { selector!.props.onChange({ target: { value: "output" } }); });
@@ -195,6 +206,7 @@ describe("白板进入与节点编辑", () => {
     expect(edge().markerEnd.type).toBe("arrowclosed");
     await act(async () => { renderer.update(createElement(CanvasView, { ...props, selectedIds: ["idea"] })); });
     expect(edge().className).toContain("edge-flowing");
+    await selectAI(renderer);
     const selector = renderer.root.findAllByType("select").find((item) => item.findAllByProps({ value: "output" }).length);
     await act(async () => { selector!.props.onChange({ target: { value: "output" } }); });
     const textareas = renderer.root.findAllByType("textarea");
