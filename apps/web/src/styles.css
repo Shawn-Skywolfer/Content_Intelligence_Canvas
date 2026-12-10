@@ -849,6 +849,7 @@ html[lang="en"] .settings-tabs { flex-wrap: nowrap; }
 .studio-result h2 { margin-top: 0; }
 .studio-result h3 { overflow-wrap: anywhere; }
 .studio-empty { color: #60656f; margin: 28px 0; }
+.studio-length-notice { background: #fff8e8; color: #69480a; border-left: 3px solid #a16b13; border-radius: 4px; padding: 12px 14px; }
 .studio-progress { background: #f8f8fa; border: 1px solid #eaebee; padding: 14px; margin-bottom: 18px; border-radius: 6px; }
 .studio-progress progress { width: 100%; accent-color: #b90022; }
 .studio-progress > a { display: inline-block; margin-top: 10px; }

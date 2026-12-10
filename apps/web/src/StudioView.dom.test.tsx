@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { api, type AvailableModel, type Source, type StudioJob } from "./api";
+import { api, type AvailableModel, type Source, type StudioDraft, type StudioJob } from "./api";
 import App from "./App";
 import StudioView from "./StudioView";
-import { setLocale } from "./i18n";
+import { setLocale, t } from "./i18n";
 
 const wiki: Source = { id: "a", name: "供电 Wiki", connector_type: "local_vault", root_path: "/wiki", enabled: true, parse_status: "ready" };
 const models: AvailableModel[] = ["first", "backup"].map((id, index) => ({
@@ -28,7 +28,7 @@ beforeEach(() => {
   onReview.mockClear();
   vi.spyOn(api, "availableModels").mockResolvedValue(models);
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 it("提交任务级模型，查看可验证的正文角标并转审核", async () => {
   const start = vi.spyOn(api, "startStudio").mockResolvedValue(draft);
@@ -44,6 +44,51 @@ it("提交任务级模型，查看可验证的正文角标并转审核", async (
   expect(screen.getByText(/power.md · L3/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "转内容审核" }));
   expect(onReview).toHaveBeenCalledWith({ content: "最大功率 70 W[1]。", sourceIds: ["a"] });
+});
+
+it("展示超长成稿提示，保留导出、角标、转审核和保存白板", async () => {
+  setLocale("en");
+  const lengthNotice = "已生成并尽量精简成稿（正文约 9 字，超出建议上限 8 字）。您可直接导出、转审核或按需微调。";
+  const result = { ...draft.result as StudioDraft, length_notice: lengthNotice };
+  vi.spyOn(api, "startStudio").mockResolvedValue({ ...draft, detail: lengthNotice, result });
+  const save = vi.spyOn(api, "saveStudioToProject").mockResolvedValue({
+    id: "saved-draft", type: "content", title: result.title, body: result.content, status: "draft",
+    locked: false, x: 0, y: 0, width: 100, height: 100, metadata: {}, created_by: "user",
+  });
+  const beforeBoard = vi.fn(async () => {});
+  const onBoard = vi.fn(async () => {});
+  render(<StudioView {...props} kind="compose" beforeBoard={beforeBoard} onBoard={onBoard}
+    project={{ id: "project", name: "项目", idea: "", brief: "", status: "active", created_at: "", updated_at: "" }} />);
+  fireEvent.change(screen.getByLabelText(t("目标读者")), { target: { value: "读者" } });
+  fireEvent.change(screen.getByLabelText(t("内容方向与核心观点")), { target: { value: "写作要求" } });
+  fireEvent.click(screen.getByRole("button", { name: t("开始撰写") }));
+
+  const status = await screen.findByRole("status");
+  expect(status.textContent).toContain("about 9 characters, above the suggested limit of 8");
+  fireEvent.click(screen.getByRole("button", { name: "[1]" }));
+  expect(screen.getByText("功率限制为 70 W。")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: t("转内容审核") }));
+  expect(onReview).toHaveBeenCalledWith({ content: result.content, sourceIds: ["a"] });
+  fireEvent.click(screen.getByRole("button", { name: t("保存到当前项目白板") }));
+  await waitFor(() => expect(onBoard).toHaveBeenCalledWith("saved-draft"));
+  expect(beforeBoard).toHaveBeenCalledOnce();
+  expect(save).toHaveBeenCalledWith(draft.job_id, "project");
+
+  const createObjectURL = vi.fn((_blob: Blob) => "blob:studio-draft");
+  const revokeObjectURL = vi.fn();
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = createObjectURL;
+    static revokeObjectURL = revokeObjectURL;
+  });
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    expect(this.download).toBe(`${result.title}.md`);
+  });
+  vi.useFakeTimers();
+  fireEvent.click(screen.getByRole("button", { name: t("导出 Markdown") }));
+  expect(createObjectURL.mock.calls[0][0].type).toContain("text/markdown");
+  expect(download).toHaveBeenCalledOnce();
+  vi.runOnlyPendingTimers();
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:studio-draft");
 });
 
 it("读取 DOCX，展示分级审核意见，按意见修订", async () => {

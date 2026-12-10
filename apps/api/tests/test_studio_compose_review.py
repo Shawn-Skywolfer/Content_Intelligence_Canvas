@@ -128,6 +128,44 @@ def test_compose_length_check_only_sends_cited_wiki_evidence(studio, monkeypatch
     assert saved["completed_draft"] == job["result"]
 
 
+@pytest.mark.parametrize(("language", "limit", "draft", "repaired", "chosen", "length_detail"), [
+    ("zh-CN", 3, "详细说明供电限制[1]。", "# **供电**\n\n**限制**[1]。", "# **供电**\n\n**限制**[1]。",
+     "正文约 5 字，超出建议上限 3 字"),
+    ("zh-CN", 5, "# **供电限制**[1]。", "详细说明\n\n**供电限制**[1]。", "# **供电限制**[1]。",
+     "正文约 5 字，建议上限 5 字"),
+    ("en", 3, "The exact power limit applies[1].", "**The power limit applies**[1].", "**The power limit applies**[1].",
+     "about 4 words, above the suggested limit of 3"),
+])
+def test_compose_delivers_shorter_draft_when_compression_still_exceeds_limit(
+    studio, monkeypatch, language, limit, draft, repaired, chosen, length_detail,
+):
+    client, container = studio
+    compression_calls = []
+
+    def model(_system, raw, _provider):
+        data = json.loads(raw)
+        if "question" in data:
+            return '{"queries":[]}', {}
+        if "draft" in data:
+            compression_calls.append(data["draft"]["content"])
+        return json.dumps({
+            "title": "指标",
+            "content": repaired if "draft" in data else draft,
+            "citations": [citation(1, "a", "功率限制为 70 W。")],
+        }), {}
+
+    monkeypatch.setattr(container.ai, "_complete_for_provider", model)
+    job = wait(client, client.post("/api/studio/compose/start", json=compose_values(word_limit=limit, language=language)))
+    assert (job["status"], job["progress"], job["phase"]) == ("completed", 100, "任务完成")
+    assert compression_calls == [draft]
+    result = job["result"]
+    assert result["content"] == chosen
+    assert result["citations"][0]["quote"] == "功率限制为 70 W。"
+    assert length_detail in result["length_notice"] == job["detail"]
+    saved = container.workspace.get_studio_job(job["job_id"])["context_snapshot"]
+    assert saved["completed_draft"] == result
+
+
 def test_review_and_revision_reuse_original_read_and_keep_verified_evidence(studio, monkeypatch):
     client, container = studio
     calls = []
