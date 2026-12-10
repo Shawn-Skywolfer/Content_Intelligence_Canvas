@@ -7,7 +7,7 @@ import { act, fireEvent, render, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest";
 import CanvasView from "./CanvasView";
 import { api } from "./api";
-import type { CanvasData, CanvasNode, Project, Source } from "./api";
+import type { CanvasData, CanvasNode, MagicJob, Project, Source } from "./api";
 
 class ResizeObserverStub {
   observe() {}
@@ -111,6 +111,31 @@ describe("真实 React Flow 中的研究历史跳转", () => {
 });
 
 describe("任务日志、删除与视频时长", () => {
+  it("暂停后迟到的运行状态不会覆盖续跑控件", async () => {
+    const running: MagicJob = {
+      job_id: "job", project_id: project.id, node_ids: [ids[0]], status: "running",
+      phase: "模型处理中", progress: 40, detail: "", created_at: "",
+    };
+    const paused: MagicJob = { ...running, status: "paused", phase: "已暂停" };
+    let finishPoll!: (jobs: MagicJob[]) => void;
+    const oldPoll = new Promise<MagicJob[]>((resolve) => { finishPoll = resolve; });
+    const poll = vi.spyOn(api, "listMagicJobs").mockResolvedValueOnce([running])
+      .mockReturnValueOnce(oldPoll).mockResolvedValue([paused]);
+    vi.spyOn(api, "pauseMagicJob").mockResolvedValue(paused);
+    vi.spyOn(api, "listContentFormats").mockResolvedValue([]);
+    const board = { ...canvas, nodes: [{ ...nodes[0], summary: "已知摘要" }] };
+    const view = render(<CanvasView project={project} canvas={board} selectedIds={[]} setSelectedIds={() => {}}
+      onChange={() => {}} onRefresh={async () => {}} setStatus={() => {}} />);
+    try {
+      await waitFor(() => expect(poll).toHaveBeenCalledTimes(2), { timeout: 2500 });
+      fireEvent.click(view.getByRole("button", { name: "暂停" }));
+      await view.findByRole("button", { name: "继续" });
+      await act(async () => finishPoll([running]));
+      expect(view.getByRole("button", { name: "换用该模型并继承上下文继续" })).toBeTruthy();
+      expect(view.getByRole("button", { name: "继续" })).toBeTruthy();
+    } finally { view.unmount(); vi.restoreAllMocks(); }
+  });
+
   it("时长可以清空后重新输入，去掉前导零并按整数提交", async () => {
     vi.spyOn(api, "listMagicJobs").mockResolvedValue([]);
     vi.spyOn(api, "listContentFormats").mockResolvedValue([{ id: "video_script", name: "视频脚本", positive_prompt: "", negative_prompt: "" }]);

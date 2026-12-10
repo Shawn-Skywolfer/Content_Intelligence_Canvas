@@ -16,8 +16,19 @@ const loopback = '127.0.0.1';
 export const fixturePassword = 'local-e2e-admin-only';
 export const fixtureKey = 'local-e2e-model-only';
 export const wikiQuote = '储能系统应持续监测电池温度。';
-export const docxText = '内部技术简报：储能系统热监测需要说明适用边界。';
-export const manualDirection = '暂停续跑场景：说明储能系统热监测要求。';
+export const manualDirection = '暂停续跑场景：生成 300 秒储能系统热监测脚本并说明适用边界。';
+const videoSegments = [
+  ['开场钩子', '为什么不能只在告警后查看数据？因为储能系统应持续监测电池温度。先把这个事实记下来，再判断哪些做法要结合项目复核。'],
+  ['分清证据与判断', '查看原文时先找适用对象，再看句子是否描述了监测要求。把原文与讲解分开记录，方便技术团队复核。'],
+  ['说明适用条件', '准备阈值说明时，先确认现场项目的条件。资料未给出统一数值时，把具体阈值列为待核验事项。'],
+  ['复核监测信息', '在画面中打开监测示意图。回读 Wiki，核对监测对象是否写成了电池温度，再标注仍需要项目资料回答的问题。'],
+  ['行动引导', '会后请记录当前项目采用的核验依据，把待确认条件交给项目团队复核。再次打开证据卡，检查原文与脚本能否对应。'],
+];
+export const videoScript = videoSegments.map(([title, narration], index) =>
+  `## 0${index}:00–0${index + 1}:00 ${title}\n\n` +
+  `**画面**：显示储能系统监测示意图，切换至「${title}」说明卡，最后定格在 Wiki 原文位置。\n\n` +
+  `**口播**：${narration}\n\n**字幕**：${title} · 参见 Wiki 证据 [1]。`
+).join('\n\n') + '\n\n[1] thermal.md · ' + wikiQuote;
 
 async function listen(t, handler) {
   const server = createServer(handler);
@@ -42,17 +53,10 @@ function stageOf(system) {
   if (system.startsWith('你是基于企业 LLM Wiki')) return 'wiki-answer';
   if (system.startsWith('你是企业内容研究助手')) return 'research';
   if (system.startsWith('你是内容白板共创助手')) return 'board';
+  if (system.startsWith('你是双语内容创作助手') && system.includes('视频号 / 短视频脚本')) return 'video';
   if (system.startsWith('你是内容简报的独立审阅者')) return 'brief-check';
-  if (system.startsWith('逐项应用 review_presets')) return 'review';
-  if (system.startsWith('产出可直接使用的全文')) return system.includes('根据 findings 修订') ? 'revise' : 'compose';
   if (system.startsWith('你是中文内容白板的节点摘要助手')) return 'summary';
   throw new Error('Unhandled model prompt: ' + system.slice(0, 140));
-}
-
-function citation(data) {
-  const doc = data.wiki_evidence.find(item => item.text.includes(wikiQuote));
-  assert(doc?.source_id && doc.chunk_id && doc.path, 'Model input lacks the original Wiki evidence');
-  return { chunk_id: doc.chunk_id, source_id: doc.source_id, path: doc.path, quote: wikiQuote };
 }
 
 function modelContent(stage, data) {
@@ -74,19 +78,14 @@ function modelContent(stage, data) {
       return '储能监测应覆盖电池温度；具体阈值需按项目条件核验。';
     case 'brief-check': return { compliant: true, violations: [] };
     case 'summary': return { summary: '储能系统热监测的注意事项。' };
-    case 'review': {
-      const { quote, ...ref } = citation(data);
-      return {
-        verdict: 'needs_revision', summary: '建议补充条件说明',
-        findings: [{ severity: 'medium', category: '适用边界', original_excerpt: data.content,
-          issue: '适用条件不足', suggestion: '明确阈值需按项目核验', wiki_basis: [{ ...ref, excerpt: quote }] }],
-      };
+    case 'video': {
+      assert.equal(data.duration_seconds, 300);
+      assert.match(data.writing_instruction, /300 秒/);
+      assert(data.selected_nodes.some(node => node.type === 'insight' && node.body));
+      const original = data.wiki_evidence.find(item => item.text.includes(wikiQuote));
+      assert(original?.source_id && original.chunk_id && original.path, 'Video input lacks the original Wiki evidence');
+      return videoScript;
     }
-    case 'revise':
-    case 'compose':
-      return { title: stage === 'revise' ? '修订稿：储能热监测' : '储能热监测技术简报',
-        content: '储能系统应持续监测电池温度[1]。' + (stage === 'revise' ? '具体阈值按项目核验。' : ''),
-        citations: [{ index: 1, ...citation(data) }] };
     default: throw new Error('No model response for ' + stage);
   }
 }
@@ -107,11 +106,11 @@ async function startModel(t) {
       const data = stage === 'test' ? null : JSON.parse(user);
       const call = { model, stage, data };
       calls.push(call);
-      if (stage === 'compose' && model === 'internal_a' && failPrimary) {
+      if (stage === 'video' && model === 'internal_a' && failPrimary) {
         call.status = 502;
         return send(res, 502, { error: { message: 'Controlled local upstream failure' } });
       }
-      if (stage === 'compose' && model === 'internal_b' && data.direction === manualDirection) {
+      if (stage === 'video' && model === 'internal_b' && data.writing_instruction === manualDirection) {
         call.stalled = true;
         // Hold the response open until the browser pauses the task.
         return;
@@ -150,10 +149,8 @@ function pythonPath() {
 }
 
 function fixtures(python, directory) {
-  // Python's standard library writes valid ZIP and Office Open XML packages on every platform.
   execFileSync(python, ['-c', `
 from pathlib import Path
-from xml.sax.saxutils import escape
 from zipfile import ZipFile
 import sys
 
@@ -164,11 +161,7 @@ with ZipFile(root / 'wiki.zip', 'w') as archive:
     archive.writestr('wiki/_agent_context/overview.md', '# 总览\\n储能热监测与安全。')
     archive.writestr('wiki/_agent_context/domain-map.md', '# 领域图\\n电池温度是储能热监测的内容。')
 
-with ZipFile(root / 'review.docx', 'w') as archive:
-    archive.writestr('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
-    archive.writestr('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
-    archive.writestr('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + escape(sys.argv[3]) + '</w:t></w:r></w:p></w:body></w:document>')
-`, directory, wikiQuote, docxText], { cwd: apiDir, timeout: 20_000 });
+`, directory, wikiQuote], { cwd: apiDir, timeout: 20_000 });
 }
 
 async function startApi(t, python, directory) {
@@ -237,7 +230,7 @@ export async function startFullstack(t) {
     const model = await startModel(t);
     const api = await startApi(t, python, directory);
     const url = await serveWeb(t, api.address);
-    return { directory, url, model, api, wiki: join(directory, 'wiki.zip'), docx: join(directory, 'review.docx') };
+    return { directory, url, model, api, wiki: join(directory, 'wiki.zip') };
   } finally {
     t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   }

@@ -2,11 +2,11 @@ import { beforeEach as resetTestLanguage } from "vitest";
 import { setLocale as setTestLocale } from "./i18n";
 resetTestLanguage(() => setTestLocale("zh-CN"));
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { api } from "./api";
-import type { CanvasData, CanvasNode, Project, ResearchRun, Provider, Source } from "./api";
+import type { CanvasData, CanvasNode, ContentAsset, Project, ResearchRun, Provider, Source } from "./api";
 
 vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 
@@ -31,7 +31,13 @@ const run: ResearchRun = {
   created_at: "2026-09-23T00:00:00Z", completed_at: "2026-09-23T00:02:00Z",
 };
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); window.history.replaceState(null, "", "/"); });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const wikiSources: Source[] = [
   { id: "cooling", name: "液冷 Wiki", connector_type: "local_vault", root_path: "/cooling", enabled: true, parse_status: "pending" },
@@ -40,6 +46,27 @@ const wikiSources: Source[] = [
 ];
 
 describe("项目知识库与托管设置", () => {
+  it("仅展示核心导航与设置，并将旧撰写和审核链接返回项目", async () => {
+    vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+    vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: false, server_mode: true });
+    vi.spyOn(api, "listProjects").mockResolvedValue([]);
+    vi.spyOn(api, "listSources").mockResolvedValue([]);
+    window.history.replaceState(null, "", "/#/compose");
+    const view = render(<App />);
+    const nav = within(view.getByRole("navigation", { name: "主要导航" }));
+    expect(nav.getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+      .toEqual(["项目", "快速研究", "内容白板", "内容资产", "设置"]);
+    expect(await view.findByLabelText("研究主题")).toBeTruthy();
+    expect(window.location.hash).toBe("");
+
+    fireEvent.click(nav.getByRole("button", { name: "内容资产" }));
+    expect(await view.findByText("请先选择项目")).toBeTruthy();
+    window.history.replaceState(null, "", "/#review");
+    fireEvent(window, new HashChangeEvent("hashchange"));
+    expect(await view.findByLabelText("研究主题")).toBeTruthy();
+    expect(window.location.hash).toBe("");
+  });
+
   it("创建时绑定 Wiki，快速研究默认使用项目 Wiki 并允许切换绑定", async () => {
     vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
     vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: true, server_mode: true });
@@ -296,5 +323,85 @@ describe("历史研究与项目入口", () => {
     fireEvent.click(view.getByRole("button", { name: "删除" }));
     await waitFor(() => expect(deleted).toHaveBeenCalledWith(project.id));
     view.unmount();
+  });
+
+  it.each([
+    { order: "摘要先返回", summaryFirst: true },
+    { order: "白板先返回", summaryFirst: false },
+  ])("保存内容资产时保留并发摘要及节点关联（$order）", async ({ summaryFirst }) => {
+    const output = { ...nodes[0], type: "output", title: "五分钟脚本", summary: "旧摘要" };
+    const asset: ContentAsset = {
+      id: "a1", project_id: project.id, node_id: output.id, format: "video_script", title: output.title,
+      body: output.body, evidence: [], status: "draft", version: 1, created_at: "", updated_at: "",
+    };
+    const linked = { ...output, metadata: { asset_id: asset.id } };
+    const refresh = deferred<CanvasData>();
+    const summary = deferred<CanvasNode>();
+    const assetPageRead = deferred<ContentAsset[]>();
+    vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+    vi.spyOn(api, "listProjects").mockResolvedValue([project]);
+    vi.spyOn(api, "listSources").mockResolvedValue([]);
+    vi.spyOn(api, "listContentFormats").mockResolvedValue([]);
+    vi.spyOn(api, "listMagicJobs").mockResolvedValue([]);
+    const getCanvas = vi.spyOn(api, "getCanvas").mockResolvedValueOnce({ ...canvas, nodes: [output] })
+      .mockReturnValueOnce(refresh.promise);
+    const listAssets = vi.spyOn(api, "listAssets").mockResolvedValueOnce([]).mockResolvedValueOnce([asset])
+      .mockReturnValue(assetPageRead.promise);
+    const summarize = vi.spyOn(api, "summarizeNode").mockReturnValue(summary.promise);
+    vi.spyOn(api, "saveNodeAsAsset").mockResolvedValue({ asset, node: linked, message: "内容已保存到内容资产" });
+    const saveCanvas = vi.spyOn(api, "saveCanvas").mockImplementation(async (_id, data) => ({
+      ...data, nodes: data.nodes.map((node) => ({ ...node, metadata: linked.metadata })),
+    }));
+    const view = render(<App />);
+    await view.findByRole("button", { name: /AIDC 液冷研究/ });
+    fireEvent.click(view.getByRole("button", { name: "内容白板" }));
+    fireEvent.click(await view.findByText(output.title));
+    fireEvent.click(view.getByRole("button", { name: "重新生成摘要" }));
+    await waitFor(() => expect(summarize).toHaveBeenCalledWith(project.id, output.id, true));
+    fireEvent.click(view.getByRole("button", { name: "保存到内容资产" }));
+    await waitFor(() => expect(getCanvas).toHaveBeenCalledTimes(2));
+
+    const summarized = { ...output, summary: "并发生成的新摘要" };
+    const linkedCanvas = { ...canvas, nodes: [linked] };
+    if (summaryFirst) {
+      await act(async () => summary.resolve(summarized));
+      await act(async () => refresh.resolve(linkedCanvas));
+    } else {
+      await act(async () => {
+        refresh.resolve(linkedCanvas);
+        summary.resolve(summarized);
+      });
+    }
+    expect(view.getByRole("button", { name: "更新内容资产" })).toBeTruthy();
+    expect(view.getAllByText(summarized.summary).length).toBeGreaterThan(0);
+    fireEvent.click(view.getByRole("button", { name: "内容资产" }));
+    expect(await view.findByRole("heading", { name: asset.title })).toBeTruthy();
+    expect(saveCanvas).toHaveBeenLastCalledWith(project.id, expect.objectContaining({
+      nodes: [expect.objectContaining({ summary: summarized.summary })],
+    }));
+    expect(listAssets).toHaveBeenCalledTimes(3);
+    await act(async () => assetPageRead.resolve([asset]));
+  });
+
+  it("每次进入内容资产都会独立刷新列表，即使白板已经缓存", async () => {
+    const asset: ContentAsset = {
+      id: "a2", project_id: project.id, format: "video_script", title: "新增视频脚本",
+      body: "更新后的正文", evidence: [], status: "draft", version: 1, created_at: "", updated_at: "",
+    };
+    vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+    vi.spyOn(api, "listProjects").mockResolvedValue([project]);
+    vi.spyOn(api, "listSources").mockResolvedValue([]);
+    vi.spyOn(api, "listContentFormats").mockResolvedValue([]);
+    vi.spyOn(api, "listMagicJobs").mockResolvedValue([]);
+    const getCanvas = vi.spyOn(api, "getCanvas").mockResolvedValue({ ...canvas, nodes: [] });
+    const listAssets = vi.spyOn(api, "listAssets").mockResolvedValueOnce([]).mockResolvedValue([asset]);
+    const view = render(<App />);
+    await view.findByRole("button", { name: /AIDC 液冷研究/ });
+    fireEvent.click(view.getByRole("button", { name: "内容白板" }));
+    await view.findByText("选择一个节点");
+    fireEvent.click(view.getByRole("button", { name: "内容资产" }));
+    expect(await view.findByRole("heading", { name: asset.title })).toBeTruthy();
+    expect(getCanvas).toHaveBeenCalledTimes(1);
+    expect(listAssets).toHaveBeenNthCalledWith(2, project.id);
   });
 });

@@ -87,32 +87,28 @@ const researchNode = {
   metadata: { research_source_id: 'ks_smoke', evidence: [evidence] },
 };
 const outputNode = {
-  ...researchNode, id: 'node_output', x: 440, title: '下游判断', body: '根据 Wiki，建议使用热监测。',
+  ...researchNode, id: 'node_output', type: 'insight', x: 440, title: '下游判断', body: '根据 Wiki，建议使用热监测。',
   metadata: { ...researchNode.metadata, source_node_ids: [researchNode.id], brief_check: { status: 'passed' } },
 };
 const edge = { id: 'edge_1', source_node_id: researchNode.id, target_node_id: outputNode.id, relation: 'context', metadata: {} };
-const draft = {
-  title: '储能技术简报', content: '保持热监测 [1]。',
-  citations: [{ index: 1, ...evidence, quote: evidence.excerpt, lines: [2, 2] }],
+const videoNode = {
+  ...outputNode, id: 'node_video', type: 'output', x: 850, title: '5 分钟热监测视频脚本',
+  body: '## 00:00–05:00 热监测脚本\n\n画面：演示储能系统。口播：应进行热监测。字幕：持续监测 [1]。',
+  metadata: { ...outputNode.metadata, source_node_ids: [outputNode.id], format: 'video_script' },
 };
-const revised = { ...draft, title: '修订储能技术简报', content: '持续热监测 [1]，并核对适用条件。' };
-const studioNode = { ...outputNode, id: 'node_studio', x: 860, title: draft.title, body: draft.content,
-  metadata: { studio_job_id: 'studio_compose', evidence: draft.citations } };
-const reviewResult = { verdict: 'needs_revision', summary: '补充适用条件',
-  findings: [{ severity: 'medium', category: '适用条件', issue: '条件缺失', wiki_basis: [],
-    original_excerpt: draft.content, suggestion: '补充具体条件' }] };
+const videoEdge = { ...edge, id: 'edge_video', source_node_id: outputNode.id, target_node_id: videoNode.id };
+const videoFormat = { id: 'video_script', name: '视频号 / 短视频脚本', positive_prompt: '', negative_prompt: '' };
 
 async function mockServer(t, { failMagic = false, configure = false, browserErrors = false, managedKnowledge = false,
-  managedSettings = false, failStudio = false, reuseWiki = false } = {}) {
+  managedSettings = false, failVideo = false, reuseWiki = false } = {}) {
   const projects = [existingProject], sources = [existingSource], providers = [baseProvider];
   if (reuseWiki) sources.push(reusedSource);
   const actions = [];
   const errors = [];
   const searchRequests = [];
+  const jobs = new Map();
   let searchResult;
-  let active = baseProvider.id, refresh, research, magic;
-  let studioSaved = false;
-  const studio = new Map();
+  let active = baseProvider.id, refresh, research, asset;
   const byId = id => providers.find(provider => provider.id === id);
   const list = (kind, items, id) => {
     const index = items.findIndex(item => item.id === id);
@@ -182,7 +178,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'GET /analytics/admin/records': return json(null);
         case 'GET /providers/health': return json({});
         case 'GET /settings/mcp-search': return browserErrors ? json({ detail: 'fixture 503' }, 503) : json({});
-        case 'GET /content-formats': return json([]);
+        case 'GET /content-formats': return json([videoFormat]);
         case 'GET /providers': return json(providers);
         case 'GET /providers/available': return json(providers.filter(provider => provider.enabled).map(provider => ({
           id: provider.id, display_name: provider.name, model_name: provider.model_name, is_default: provider.id === active,
@@ -280,13 +276,17 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
           assert.deepEqual(data.source_ids, ['ks_smoke']);
           projects.push({ ...existingProject, ...data, id: 'pj_smoke' });
           return json(projects.at(-1));
-        case 'GET /projects/pj_smoke/runs':
-        case 'GET /projects/pj_smoke/assets': return json([]);
-        case 'GET /projects/pj_smoke/canvas':
+        case 'GET /projects/pj_smoke/runs': return json([]);
+        case 'GET /projects/pj_smoke/assets': return json(asset ? [{ ...asset, node_id: videoNode.id }] : []);
+        case 'GET /projects/pj_smoke/canvas': {
+          const insightDone = jobs.get('magic_fixture')?.status === 'completed';
+          const videoDone = jobs.get('magic_video')?.status === 'completed';
+          const video = asset ? { ...videoNode, metadata: { ...videoNode.metadata, asset_id: asset.id } } : videoNode;
           return json({ id: 'canvas_1', project_id: 'pj_smoke', updated_at: now, viewport: { x: 0, y: 0, zoom: 1 },
-            nodes: studioSaved ? [researchNode, outputNode, studioNode]
-              : magic?.status === 'completed' ? [researchNode, outputNode] : research?.status === 'completed' ? [researchNode] : [],
-            edges: magic?.status === 'completed' ? [edge] : [] });
+            nodes: [...(research?.status === 'completed' ? [researchNode] : []), ...(insightDone ? [outputNode] : []),
+              ...(videoDone ? [video] : [])],
+            edges: [...(insightDone ? [edge] : []), ...(videoDone ? [videoEdge] : [])] });
+        }
         case 'PUT /projects/pj_smoke/canvas':
           return json({ ...data, id: 'canvas_1', project_id: 'pj_smoke', updated_at: now });
         case 'POST /projects/pj_smoke/research/quick/start':
@@ -299,66 +299,51 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         case 'GET /research/jobs/research_1':
           research = { ...research, status: 'completed', progress: 100, result: { nodes: [researchNode], used_llm: true } };
           return json(research);
-        case 'POST /projects/pj_smoke/magic/start':
-          assert.deepEqual(data.node_ids, [researchNode.id]);
+        case 'POST /projects/pj_smoke/magic/start': {
+          const video = data.output_type === 'output';
+          assert.deepEqual(data.node_ids, [video ? outputNode.id : researchNode.id]);
           assert.equal(data.web_search, false);
           if (reuseWiki) assert.equal(data.provider_id, baseProvider.id);
-          magic = { job_id: 'magic_fixture', node_ids: data.node_ids, request: data, status: 'running', progress: 10,
-            attempt: 1, created_at: now, updated_at: now };
-          return json(magic);
-        case 'GET /projects/pj_smoke/magic/jobs': return json(magic ? [magic] : []);
-        case 'GET /magic/jobs/magic_fixture':
-          magic = failMagic ? { ...magic, status: 'failed', error: 'fixture timeout · Bearer ' + fakeKey + ' · ' + fakePassword }
-            : { ...magic, status: 'completed', progress: 100, result: { node: outputNode, used_llm: true } };
-          return json(magic);
-        case 'GET /magic/jobs/magic_fixture/logs/export':
-          assert.equal(url.searchParams.get('format'), 'json');
-          assert(projects.some(project => project.id === 'pj_smoke'), 'must collect logs before cleanup');
-          actions.push('export:magic');
-          return json({ task: { ...magic, extra: { api_key: fakeKey } }, logs: [{ detail: magic.error, metrics: { timeout_seconds: 60 } }] });
-        case 'POST /studio/compose/start':
-        case 'POST /studio/review/start':
-        case 'POST /studio/jobs/studio_review/revise': {
-          const kind = path.endsWith('/revise') ? 'revise' : path.split('/')[2];
-          assert.equal(data.provider_id, active);
-          if (kind !== 'revise') assert.deepEqual(data.source_ids, ['ks_smoke']);
-          if (kind === 'compose') {
-            assert(data.de_ai_style && data.audience && data.word_limit === (reuseWiki ? 1750 : 1500) && data.purpose === 'executive_brief');
+          if (video) {
+            assert.equal(data.format, 'video_script');
+            assert.equal(data.duration_seconds, 300);
+            assert.match(data.instruction, /300 秒/);
+          } else {
+            assert.equal(data.output_type, 'insight');
           }
-          if (kind === 'review') {
-            assert.equal(data.content, draft.content);
-            assert(data.review_presets.includes('fact_check') && data.prompt);
-          }
-          const job = { job_id: 'studio_' + kind, kind, status: 'running', progress: 10 };
-          studio.set(job.job_id, job);
-          actions.push('studio:' + kind);
+          const job = { job_id: video ? 'magic_video' : 'magic_fixture', node_ids: data.node_ids, request: data,
+            status: 'running', progress: 10, attempt: 1, created_at: now, updated_at: now };
+          assert(!jobs.has(job.job_id));
+          jobs.set(job.job_id, job);
           return json(job);
         }
-        case 'GET /studio/jobs/studio_compose':
-        case 'GET /studio/jobs/studio_review':
-        case 'GET /studio/jobs/studio_revise': {
-          const job = studio.get(path.split('/').at(-1));
-          if (failStudio && job.kind === 'revise') {
-            return json(Object.assign(job, { status: 'failed', error: `${adminToken} ${adminPassword} Bearer ${fakeKey}` }));
-          }
-          return json(Object.assign(job, { status: 'completed', progress: 100,
-            result: { compose: draft, review: reviewResult, revise: revised }[job.kind] }));
+        case 'GET /projects/pj_smoke/magic/jobs': return json([...jobs.values()]);
+        case 'GET /magic/jobs/magic_fixture':
+        case 'GET /magic/jobs/magic_video': {
+          const id = path.split('/').at(-1);
+          const video = id === 'magic_video';
+          const job = jobs.get(id);
+          assert(job, `Unexpected poll for ${id}`);
+          Object.assign(job, (video ? failVideo : failMagic)
+            ? { status: 'failed', error: `fixture timeout · ${video ? adminToken + ' ' + adminPassword + ' ' : ''}Bearer ${fakeKey} · ${fakePassword}` }
+            : { status: 'completed', progress: 100, result: { node: video ? videoNode : outputNode, used_llm: true } });
+          return json(job);
         }
-        case 'POST /studio/review/extract-file':
-          assert.equal(url.searchParams.get('filename'), 'smoke-review.md');
-          assert.match(raw.toString(), /^# 文件提取验收/);
-          actions.push('studio:extract');
-          return json({ filename: 'smoke-review.md', content: raw.toString() });
-        case 'POST /studio/compose/studio_compose/save-to-project':
-          assert.equal(data.project_id, 'pj_smoke');
-          studioSaved = true;
-          return json(studioNode);
-        case 'GET /studio/jobs/studio_compose/logs/export':
-        case 'GET /studio/jobs/studio_review/logs/export':
-        case 'GET /studio/jobs/studio_revise/logs/export':
-          actions.push('export:' + path.split('/')[3]);
-          return json({ job_id: path.split('/')[3], events: [{ detail: `${adminToken} ${adminPassword} Bearer ${fakeKey}`,
-            admin_token: adminToken }] });
+        case 'GET /magic/jobs/magic_fixture/logs/export':
+        case 'GET /magic/jobs/magic_video/logs/export': {
+          const job = jobs.get(path.split('/').at(-3));
+          assert.equal(url.searchParams.get('format'), 'json');
+          assert(projects.some(project => project.id === 'pj_smoke'), 'must collect logs before cleanup');
+          actions.push('export:' + job.job_id);
+          return json({ task: { ...job, extra: { api_key: fakeKey } }, logs: [{ detail: job.error, metrics: { timeout_seconds: 60 } }] });
+        }
+        case 'POST /projects/pj_smoke/nodes/node_video/save-asset':
+          assert.equal(jobs.get('magic_video')?.status, 'completed');
+          assert(!asset);
+          asset = { id: 'asset_video', project_id: 'pj_smoke', format: 'video_script',
+            title: videoNode.title, body: videoNode.body, evidence: [evidence], version: 1, updated_at: now };
+          actions.push('save:video');
+          return json({ asset, node: { ...videoNode, metadata: { ...videoNode.metadata, asset_id: asset.id } }, message: '内容资产已保存' });
         case 'DELETE /projects/pj_smoke': list('project', projects, 'pj_smoke'); return json(null, 204);
         case 'DELETE /knowledge-sources/ks_smoke':
           if (managedKnowledge) assert(admin);
@@ -380,7 +365,7 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
   return { url: `http://127.0.0.1:${server.address().port}${entry}`, actions, errors, projects, sources, providers, searchRequests };
 }
 
-async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0, skipStudio = true) {
+async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0) {
   const dir = await mkdtemp(join(tmpdir(), 'cic-smoke-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'fixture.zip');
@@ -388,8 +373,7 @@ async function fixtureRun(t, args, env = {}, wiki = zip, expectedExit = 0, skipS
   await writeFile(path, wiki);
   let stdout, stderr, code = 0;
   try {
-    ({ stdout, stderr } = await run(process.execPath, [runFile, '--wiki-zip', path, '--out-dir', out,
-      ...(skipStudio ? ['--skip-studio'] : []), ...args],
+    ({ stdout, stderr } = await run(process.execPath, [runFile, '--wiki-zip', path, '--out-dir', out, ...args],
     { timeout: 90_000, env: { ...process.env, CIC_LIVE_URL: '', CIC_BASIC_AUTH: undefined,
       CIC_ADMIN_PASSWORD: undefined, CIC_ADMIN_USERNAME: undefined, ...env } }));
   } catch (error) {
@@ -421,7 +405,15 @@ test('existing model runs the production frontend against a prefixed mock backen
   assert.equal(report.steps.find(s => s.name.includes('简报')).details.brief_check, 'passed');
   const files = await readdir(out);
   assert(report.steps.every(step => files.includes(step.screenshot) && Number.isFinite(step.duration_ms)));
-  assert.deepEqual(mock.actions, ['delete:project', 'delete:source']);
+  assert.deepEqual(mock.actions, ['save:video', 'delete:project', 'delete:source']);
+  const video = report.steps.find(s => s.details?.duration_seconds === 300);
+  assert.equal(video.details.output_type, 'output');
+  assert.equal(video.details.format, 'video_script');
+  assert.equal(video.details.brief_check, 'passed');
+  assert.equal(video.details.verified_chunk_id, evidence.chunk_id);
+  assert(report.steps.some(s => s.details?.body_opened && s.details.format === 'video_script'));
+  assert.deepEqual(report.steps.find(s => s.name === '检查撰写与审核入口').details,
+    { studio_available: false, studio_skipped: true });
   assert.deepEqual(mock.searchRequests, ['start', 'sync']);
   assert.deepEqual(mock.projects, [existingProject]);
   assert.deepEqual(mock.sources, [existingSource]);
@@ -446,7 +438,7 @@ test('configure failure captures redacted Magic logs before cleanup and restores
   for (const value of [fakeKey, fakePassword, auth]) {
     assert(![markdown, stdout, raw, log].some(text => text.includes(value)));
   }
-  assert.deepEqual(mock.actions, ['activate:provider_smoke', 'export:magic', 'delete:project', 'delete:source',
+  assert.deepEqual(mock.actions, ['activate:provider_smoke', 'export:magic_fixture', 'delete:project', 'delete:source',
     'activate:provider_existing', 'delete:provider']);
   assert.deepEqual(mock.providers, [baseProvider]);
   assert.deepEqual(mock.errors, []);
@@ -456,7 +448,7 @@ test('cleanup=false leaves only this run’s project and source for supervised i
   const mock = await mockServer(t);
   const { report } = await fixtureRun(t, ['--url', mock.url, '--cleanup', 'false']);
   assert.equal(report.steps.at(-1).details.enabled, false);
-  assert.deepEqual(mock.actions, []);
+  assert.deepEqual(mock.actions, ['save:video']);
   assert.equal(mock.projects.length, 2);
   assert.equal(mock.sources.length, 2);
   assert.deepEqual(mock.errors, []);
@@ -469,7 +461,7 @@ test('browser errors and business 5xx fail the report even when the workflow pas
   assert(report.issues.some(issue => issue.kind === 'console.error' && issue.detail === 'fixture console'));
   assert(report.issues.some(issue => issue.kind === 'pageerror' && issue.detail === 'fixture pageerror'));
   assert(report.issues.some(issue => issue.kind === 'api.5xx' && issue.detail.includes('/api/settings/mcp-search')));
-  assert.deepEqual(mock.actions, ['export:magic', 'delete:project', 'delete:source']);
+  assert.deepEqual(mock.actions, ['save:video', 'export:magic_fixture', 'export:magic_video', 'delete:project', 'delete:source']);
   assert.deepEqual(mock.errors, []);
 });
 
@@ -483,48 +475,47 @@ test('administrator-managed knowledge policy stops the run before mutations', as
   assert.deepEqual(mock.errors, []);
 });
 
-test('managed admin and Studio browser flow parses Wiki, hands off draft and downloads revision', async t => {
+test('managed admin browser flow parses Wiki and saves a video script asset with Studio hidden', async t => {
   const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true });
   const { report } = await fixtureRun(t, ['--url', mock.url, '--managed-mode', 'managed'],
-    { CIC_ADMIN_PASSWORD: adminPassword }, zip, 0, false);
+    { CIC_ADMIN_PASSWORD: adminPassword });
   assert(report.steps.some(step => step.details?.parse_status === 'ready' && step.details?.summary_verified));
-  assert.equal(report.steps.find(step => step.details?.verdict)?.details.findings, 1);
-  assert(report.steps.some(step => step.details?.markdown_downloaded));
-  assert.deepEqual(mock.actions, ['admin:login', 'admin:upload', 'studio:compose', 'studio:extract', 'studio:review',
-    'studio:revise', 'delete:project', 'delete:source']);
+  assert(report.steps.some(step => step.details?.studio_skipped));
+  assert(report.steps.some(step => step.details?.body_opened));
+  assert.deepEqual(mock.actions, ['admin:login', 'admin:upload', 'save:video', 'delete:project', 'delete:source']);
   assert.deepEqual(mock.errors, []);
 });
 
 test('managed frontstage reuses a ready Wiki without credentials and polls asynchronous search', async t => {
   const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true, reuseWiki: true });
   const { report } = await fixtureRun(t, ['--url', mock.url, '--reuse-wiki', '--existing-source', 'wiki-2026113-',
-    '--word-limit', '1750'], {}, Buffer.from('not a ZIP'), 0, false);
+    '--skip-studio'], {}, Buffer.from('not a ZIP'));
   assert.equal(report.steps.find(step => step.name === '复用就绪 Wiki').details.id, reusedSource.id);
   assert.equal(report.steps.find(step => step.name === '知识检索与证据溯源').details.job_id, 'search_fixture');
-  assert(report.steps.some(step => step.details?.markdown_downloaded));
+  assert(report.steps.some(step => step.details?.body_opened));
   assert.deepEqual(mock.searchRequests, ['start', 'poll', 'poll']);
-  assert.deepEqual(mock.actions, ['studio:compose', 'studio:extract', 'studio:review', 'studio:revise', 'delete:project']);
+  assert.deepEqual(mock.actions, ['save:video', 'delete:project']);
   assert.deepEqual(mock.projects, [existingProject]);
   assert.deepEqual(mock.sources, [existingSource, reusedSource]);
   assert.deepEqual(mock.providers, [baseProvider]);
   assert.deepEqual(mock.errors, []);
 });
 
-test('revision failure exports redacted Studio logs before managed cleanup', async t => {
-  const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true, configure: true, failStudio: true });
+test('video generation failure exports redacted whiteboard logs before managed cleanup', async t => {
+  const mock = await mockServer(t, { managedKnowledge: true, managedSettings: true, configure: true, failVideo: true });
   const { report, out, raw, stdout } = await fixtureRun(t,
     ['--url', mock.url, '--admin-password', adminPassword, '--model-mode', 'configure'], {
       CIC_BASIC_AUTH: 'fixture-user:' + fakePassword,
       CIC_TEST_PROVIDER_URL: 'http://model.invalid/v1', CIC_TEST_MODEL: 'fixture-thinking',
       CIC_TEST_API_KEY: fakeKey, CIC_TEST_CONTEXT_WINDOW: '65536', CIC_TEST_REASONING_MODE: 'thinking',
       CIC_TEST_STREAM: 'true', CIC_TEST_PROVIDER_INTERNAL: 'true',
-    }, zip, 1, false);
-  const studioLogs = report.diagnostics.map(item => item.file).filter(file => file?.startsWith('studio_'));
-  assert.deepEqual(studioLogs, ['studio_compose-log.json', 'studio_review-log.json', 'studio_revise-log.json']);
-  const log = await readFile(join(out, 'studio_revise-log.json'), 'utf8');
+    }, zip, 1);
+  assert(report.steps.some(step => step.screenshot?.endsWith('-video-failed.png')));
+  assert.deepEqual(report.diagnostics.map(item => item.file), ['magic_fixture-log.json', 'magic_video-log.json']);
+  const log = await readFile(join(out, 'magic_video-log.json'), 'utf8');
   assert.match(log, /已隐藏/);
   for (const secret of [adminPassword, adminToken, fakeKey]) assert(![log, raw, stdout].some(text => text.includes(secret)));
-  assert(mock.actions.indexOf('export:studio_revise') < mock.actions.indexOf('delete:source'));
+  assert(mock.actions.indexOf('export:magic_video') < mock.actions.indexOf('delete:source'));
   assert.deepEqual(mock.actions.slice(-2), ['activate:provider_existing', 'delete:provider']);
   assert.deepEqual(mock.providers, [baseProvider]);
   assert.deepEqual(mock.errors, []);

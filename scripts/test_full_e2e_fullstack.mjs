@@ -4,8 +4,8 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
-import { docxText, fixtureKey, fixturePassword, manualDirection, startFullstack, wikiQuote } from './e2e_fullstack_harness.mjs';
-import { fillCompose, parseOptions, run } from './smoke_live_e2e.mjs';
+import { fixtureKey, fixturePassword, manualDirection, startFullstack, videoScript, wikiQuote } from './e2e_fullstack_harness.mjs';
+import { parseOptions, run } from './smoke_live_e2e.mjs';
 
 const require = createRequire(import.meta.url);
 const exact = { exact: true };
@@ -31,7 +31,7 @@ async function configureManaged(stack) {
     await page.goto(stack.url + '/#/admin');
     assert.equal(await label(page, '用户名').inputValue(), 'Admin');
     await label(page, '密码').fill(fixturePassword);
-    const login = await response(page, '/api/analytics/admin/login', 'POST', () => button(page, '登录').click());
+    await response(page, '/api/analytics/admin/login', 'POST', () => button(page, '登录').click());
     await tab(page, '模型与系统托管').click();
     for (const [field, key] of [
       ['开启全托管模式（前台隐藏技术设置）', 'admin_managed_settings'],
@@ -60,16 +60,30 @@ async function configureManaged(stack) {
       await page.getByText(model === 'internal_a' ? '已保存并设为默认调用模型' : '配置已保存', exact).waitFor();
       providers[model] = provider.id;
     }
-    const admin = { headers: { 'X-Admin-Token': login.token } };
-    const protect = await (await page.request.get(stack.url + '/api/admin/settings/security', admin)).json();
-    assert.equal(protect.protect_internal_data, true);
+    await tab(page, '数据保护').click();
+    const protection = page.locator('.security-card').getByRole('checkbox');
+    await protection.waitFor();
+    for (const enabled of [false, true]) {
+      const policy = await response(page, '/api/admin/settings/security', 'PUT', () => protection.setChecked(enabled));
+      assert.equal(policy.protect_internal_data, enabled);
+    }
     await tab(page, '知识库管理').click();
     const policy = await response(page, '/api/admin/knowledge-settings', 'PUT',
       () => label(page, '开启管理员托管知识库模式').click());
     assert.equal(policy.admin_managed_knowledge, true);
     await button(page, '返回工作台').click();
-    await page.locator('.sidebar').waitFor();
-    await page.locator('.sidebar').getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
+    const nav = page.getByRole('navigation', { name: '主要导航', ...exact });
+    await nav.waitFor();
+    await nav.getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
+    assert.deepEqual(await nav.getByRole('button').evaluateAll(items => items.map(item => item.getAttribute('aria-label'))),
+      ['项目', '快速研究', '内容白板', '内容资产']);
+    for (const view of ['compose', 'review']) {
+      await button(page, '内容资产').click();
+      await page.getByText('请先选择项目', exact).waitFor();
+      await page.goto(stack.url + '/#/' + view);
+      await label(page, '研究主题').waitFor();
+      assert.equal(new URL(page.url()).hash, '');
+    }
     await page.goto(stack.url + '/#/settings');
     await page.getByText('系统配置已由管理员托管，请前往管理后台。', exact).waitFor();
     await page.locator('.settings-card a[href="#/admin"]').waitFor();
@@ -90,7 +104,7 @@ async function configureManaged(stack) {
   }
 }
 
-test('managed Chromium flow with failover, DOCX review, and manual contextual resume', { timeout: 240_000 }, async t => {
+test('managed Chromium flow covers video asset, failover, and manual contextual resume', { timeout: 240_000 }, async t => {
   const stack = await startFullstack(t);
   try {
     const providers = await configureManaged(stack);
@@ -100,68 +114,68 @@ test('managed Chromium flow with failover, DOCX review, and manual contextual re
       '--refresh-timeout', '40', '--task-timeout', '45',
     ], { CIC_ADMIN_PASSWORD: fixturePassword });
     const exit = await run(options, {
-      async afterStudio({ page, api, studioStart, studioResult, verifyDraft, uiResponse, sourceName }) {
-        const composeCalls = () => stack.model.calls.filter(call => call.stage === 'compose' && call.data.direction === direction);
-        const assertSwitch = calls => {
-          assert.deepEqual(calls.map(call => call.model), ['internal_a', 'internal_b']);
-          assert.equal(calls[0].status, 502);
-          assert(calls[0].data.wiki_evidence.some(item => item.text.includes(wikiQuote)));
-          assert.deepEqual(calls[0].data, calls[1].data, 'Hot switch must reuse the same Wiki evidence');
-        };
-        assertSwitch(composeCalls());
-        await page.getByRole('region', { name: '任务结果', ...exact }).locator('.studio-citation').waitFor();
-        assert(stack.model.calls.some(call => call.stage === 'review' && call.data.content.includes('[1]')));
-        await uiResponse('/api/studio/review/extract-file',
-          () => page.locator('.studio-form input[type="file"]').setInputFiles(stack.docx),
-          { query: params => params.get('filename') === 'review.docx' });
-        await page.waitForFunction(content => document.querySelector('.studio-form textarea')?.value === content, docxText);
-        const docxReview = await studioStart('/api/studio/review/start', '开始审核');
-        const docxResult = await studioResult(docxReview, 'DOCX 审核');
-        assert(docxResult.findings.some(finding => finding.original_excerpt === docxText && finding.wiki_basis.length));
-        await page.locator('.studio-findings').getByText(docxText, exact).waitFor();
-        assert(stack.model.calls.some(call => call.stage === 'review' && call.data.content === docxText));
-        await fillCompose(page, { sourceName, direction, providerId: providers.internal_a });
-        const rerun = await studioStart('/api/studio/compose/start', '开始撰写');
-        await verifyDraft(await studioResult(rerun, '再次验证热切换'));
-        assertSwitch(composeCalls().slice(2));
-        const switched = await api(`/api/studio/jobs/${rerun.job_id}`);
+      async afterVideo({ page, api, uiResponse, startMagic, magicTask, magicResult, inspectMagicNode,
+        magicPath, videoJob, video, insightJob, insight, item }) {
+        const videoCalls = () => stack.model.calls.filter(call => call.stage === 'video');
+        const failover = videoCalls();
+        assert.deepEqual(failover.map(call => call.model), ['internal_a', 'internal_b']);
+        assert.equal(failover[0].status, 502);
+        assert(failover[0].data.wiki_evidence.some(item => item.text.includes(wikiQuote)));
+        assert.deepEqual(failover[0].data, failover[1].data, 'Failover must reuse the same input and Wiki evidence');
+        const switched = await api(magicPath(videoJob.job_id));
         assert.equal(switched.provider.id, providers.internal_b);
-        assert(switched.failover_notice);
-        await page.getByRole('status').filter({ hasText: switched.failover_notice }).waitFor();
+        assert(switched.events.some(event => event.metrics?.stage === 'provider_failover'));
+        assert.equal(video.node.body, videoScript);
+        assert(video.original.text.includes(wikiQuote));
+        const assetBody = page.locator('.asset-markdown');
+        assert.match(await assetBody.innerText(), /04:00–05:00 行动引导/);
+        assert((await assetBody.innerText()).includes(wikiQuote));
         stack.model.allowPrimary();
 
-        const before = stack.model.calls.length;
-        await fillCompose(page, { sourceName, direction: manualDirection, providerId: providers.internal_b });
-        const started = await studioStart('/api/studio/compose/start', '开始撰写');
+        await button(page, '内容白板').click();
+        const insightTask = await magicTask(insightJob);
+        await insightTask.getByRole('button', { name: '定位结果', ...exact }).click();
+        const started = await startMagic(insight, manualDirection, { video: true, providerId: providers.internal_b });
+        const path = magicPath(started.job_id);
+        const task = await magicTask(started);
         const deadline = Date.now() + 20_000;
-        while (!stack.model.calls.slice(before).some(call => call.stalled)) {
+        while (!videoCalls().some(call => call.stalled)) {
           assert(Date.now() < deadline, 'The paused task never reached the held model response');
           await sleep(100);
         }
-        const path = `/api/studio/jobs/${started.job_id}`;
-        const paused = await (await uiResponse(path + '/pause', () => button(page, '暂停').click())).json();
+        const paused = await (await uiResponse(path + '/pause',
+          () => task.getByRole('button', { name: '暂停', ...exact }).click())).json();
         assert.equal(paused.status, 'paused');
         assert.equal(paused.stage_completed, 'context_ready');
-        await page.locator('.resume-model select').selectOption(providers.internal_a);
+        await task.locator('.resume-model select').selectOption(providers.internal_a);
         const resumed = await (await uiResponse(path + '/resume',
-          () => button(page, '换用该模型并继承上下文继续').click())).json();
+          () => task.getByRole('button', { name: '换用该模型并继承上下文继续', ...exact }).click())).json();
         assert.equal(resumed.job_id, started.job_id);
         assert.equal(resumed.attempt, paused.attempt + 1);
+        assert.equal(resumed.stage_completed, paused.stage_completed);
         assert.equal(resumed.provider.id, providers.internal_a);
-        await verifyDraft(await studioResult(resumed, '暂停后续跑'));
-        const calls = stack.model.calls.slice(before);
-        assert.deepEqual(calls.map(call => [call.model, call.stage]), [
-          ['internal_b', 'wiki-plan'], ['internal_b', 'compose'], ['internal_a', 'compose'],
-        ], 'Resume must reuse the saved context without running retrieval again');
-        assert.deepEqual(calls[1].data.wiki_evidence, calls[2].data.wiki_evidence);
-        const finished = await api(path);
-        assert(finished.events.some(event => event.phase === '已继承知识上下文'));
-        assert.equal(finished.result.citations[0].quote, wikiQuote);
+        const result = await magicResult(resumed, '白板暂停后续跑', item);
+        const finished = await inspectMagicNode(resumed, result, insight, 'output');
+        assert.equal(finished.node.body, videoScript);
+        assert(finished.original.text.includes(wikiQuote));
+        const calls = videoCalls().slice(2);
+        assert.deepEqual(calls.map(call => call.model), ['internal_b', 'internal_a']);
+        assert.deepEqual(calls[0].data, calls[1].data, 'Resume must inherit the same input and Wiki evidence');
+        item.details = { ...item.details, attempts: resumed.attempt, inherited_stage: resumed.stage_completed,
+          resumed_provider: resumed.provider.model_name, failover_provider: switched.provider.model_name };
+        // Stop the board's polling and summary requests before cleanup deletes the project.
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await label(page, '研究主题').waitFor();
       },
     });
     const report = JSON.parse(await readFile(join(outDir, 'report.json'), 'utf8'));
     assert.equal(exit, 0, JSON.stringify(report.steps.filter(step => step.status === 'failed')) + JSON.stringify(report.issues));
     assert.equal(report.status, 'passed');
+    assert(report.steps.find(step => step.name === '知识检索与证据溯源').details.job_id);
+    assert.deepEqual(report.steps.find(step => step.name === '检查撰写与审核入口').details,
+      { studio_available: false, studio_skipped: true });
+    const available = await (await fetch(stack.url + '/api/providers/available')).json();
+    assert.equal(available.find(model => model.is_default)?.id, providers.internal_a);
     assert.equal(stack.model.calls.filter(call => call.model === 'external_c').length, 0);
     assert.deepEqual(stack.model.errors, []);
     assert.deepEqual(await (await fetch(stack.url + '/api/knowledge-sources')).json(), []);

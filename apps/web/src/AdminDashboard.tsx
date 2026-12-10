@@ -11,7 +11,8 @@ const TOKEN_KEY = "cic.analytics.admin_token";
 const PAGE_SIZE = 25;
 const languages = { "zh-CN": "简体中文", en: "English" };
 const triggers: Record<string, string> = { button_click: "按钮点击", day_rollover_visible: "跨天活跃留存" };
-const views: Record<string, string> = { home: "项目", research: "快速研究", canvas: "内容白板", content: "内容资产", compose: "内容撰写", review: "内容审核", settings: "设置" };
+const views: Record<string, string> = { home: "项目", research: "快速研究", canvas: "内容白板", content: "内容资产", settings: "设置" };
+const viewLabels: Record<string, string> = { ...views, compose: "内容撰写", review: "内容审核" };
 const clients: Record<string, string> = { cloud: "云端", server: "服务器", desktop: "桌面端", web: "网页端" };
 const actions: Record<string, string> = {
   day_rollover: "跨天活跃留存", nav_home: "项目", nav_research: "快速研究", nav_canvas: "内容白板",
@@ -453,7 +454,7 @@ function RecordsTable({ records, filters, onChange, stats }: {
   const fields = [
     { name: "locale", label: "界面语言", options: Object.entries(languages) },
     { name: "trigger_kind", label: "触发方式", options: Object.entries(triggers) },
-    { name: "view_name", label: "视图", options: Array.from(viewOptions, (value) => [value, views[value] ?? value]) },
+    { name: "view_name", label: "视图", options: Array.from(viewOptions, (value) => [value, viewLabels[value] ?? value]) },
   ] as const;
 
   return <section className="card admin-card">
@@ -472,7 +473,7 @@ function RecordsTable({ records, filters, onChange, stats }: {
         <tbody>{current && records?.items.map((item) => <tr key={item.event_id}>
           <td>{item.bucket_date}</td><td>{localTime(item.created_at)}</td><td>{t(triggers[item.trigger_kind] ?? item.trigger_kind)}</td>
           <td>{item.trigger_action ? t(actions[item.trigger_action] ?? item.trigger_action) : "—"}</td>
-          <td>{item.view_name ? t(views[item.view_name] ?? item.view_name) : "—"}</td>
+          <td>{item.view_name ? t(viewLabels[item.view_name] ?? item.view_name) : "—"}</td>
           <td>{item.locale ? t(languages[item.locale as keyof typeof languages] ?? item.locale) : "—"}</td>
           <td>{item.client_type ? t(clients[item.client_type] ?? item.client_type) : "—"}</td>
           <td><code title={item.visitor_id}>{item.visitor_id.slice(0, 8)}</code></td>
