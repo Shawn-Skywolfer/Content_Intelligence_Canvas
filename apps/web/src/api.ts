@@ -37,7 +37,7 @@ export type AvailableModel = ModelHealth & {
   context_window: number; reasoning_mode: string; description: string; priority: number;
 };
 export type StudioCitation = { index: number; source_id: string; chunk_id: string; path: string; title: string; quote: string; lines: number[] };
-export type StudioDraft = { title: string; content: string; citations: StudioCitation[] };
+export type StudioDraft = { title: string; content: string; citations: StudioCitation[]; length_notice?: string };
 export type StudioReview = {
   verdict: "passed" | "needs_revision" | "high_risk"; summary: string;
   findings: { severity: "high" | "medium" | "low"; category: string; original_excerpt: string; issue: string;

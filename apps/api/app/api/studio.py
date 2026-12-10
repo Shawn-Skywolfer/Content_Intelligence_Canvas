@@ -88,7 +88,8 @@ def _run(container, job, provider, token):
                 lambda progress, phase, detail: update(progress=progress, phase=phase, detail=detail, wait_seconds=0),
             )
             token.check()
-            update(status="completed", progress=100, phase="任务完成", detail="结果已生成", result=result)
+            update(status="completed", progress=100, phase="任务完成",
+                   detail=result.get("length_notice") or "结果已生成", result=result)
     except Exception as exc:
         if not token.event.is_set():
             message = friendly_model_error(

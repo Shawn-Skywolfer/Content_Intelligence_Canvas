@@ -29,7 +29,6 @@ from app.schemas.knowledge import (
 )
 from app.services.knowledge.indexer import source_id_for_path
 from app.services.knowledge.originals import WikiOriginalReader
-from app.services.knowledge.wiki_reasoning import WikiNoEvidenceError
 from pydantic import BaseModel, Field
 
 from app.services.ai.cancellation import CancellationToken, OperationCancelled, cancellation_scope
@@ -45,6 +44,7 @@ _search_tokens: dict[str, CancellationToken] = {}
 _search_lock = threading.Lock()
 _MAX_SEARCH_JOBS = 64
 _MAX_RUNNING_SEARCHES = 8
+_INVALID_SEARCH_JSON = "大模型未返回有效的 JSON 格式检索结果，请重试或换用其他模型。"
 
 
 @router.get("/knowledge/policy")
@@ -380,9 +380,11 @@ def search(request: SearchRequest) -> SearchResponse:
         answer, hits, trace = _search(get_container().wiki_reasoning, request)
     except PermissionError as exc:
         raise HTTPException(403, f"模型尚未获准读取内部 Wiki：{exc}。请在设置中确认数据保护选项") from exc
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
+        if _invalid_model_json(exc):
+            raise HTTPException(502, _INVALID_SEARCH_JSON) from exc
+        if isinstance(exc, ValueError):
+            raise HTTPException(422, str(exc)) from exc
         raise HTTPException(502, f"模型检索失败：{exc}") from exc
     return _search_response(request.query, answer, hits, trace)
 
@@ -391,6 +393,12 @@ def _require_enabled_search_source(source_id: str) -> None:
     source = get_container().manifest.get_source(source_id)
     if not source or not source["enabled"]:
         raise HTTPException(404, "Knowledge source not found")
+
+
+def _invalid_model_json(exc: Exception) -> bool:
+    return isinstance(exc, json.JSONDecodeError) or (
+        isinstance(exc, RuntimeError) and str(exc) == "大模型没有返回有效 JSON"
+    )
 
 
 def _search(reasoning, request: SearchRequest, on_answer=None):
@@ -407,10 +415,17 @@ def _search(reasoning, request: SearchRequest, on_answer=None):
         },
     )
     if on_answer:
-        on_answer()
+        on_answer("模型正在根据 Wiki 原始证据生成回答")
+    answer_options = {"top_k": request.top_k, "agent_context": planning_trace.get("agent_context")}
+    try:
+        return reasoning.answer(request.query, hits, **answer_options)
+    except (ValueError, RuntimeError) as exc:
+        if not isinstance(exc, ValueError) and not _invalid_model_json(exc):
+            raise
+    if on_answer:
+        on_answer("模型回答的格式或引用校验未通过，正在基于已有证据重试生成回答")
     return reasoning.answer(
-        request.query, hits, top_k=request.top_k,
-        agent_context=planning_trace.get("agent_context"),
+        request.query, hits, **answer_options, retry=True,
     )
 
 
@@ -445,9 +460,9 @@ def _run_search_job(job_id, reasoning, request, provider, token) -> None:
             if job and job["status"] == "running":
                 job.update(changes)
 
-    def on_answer():
+    def on_answer(detail):
         token.check()
-        update(progress=65, phase="生成回答", detail="模型正在根据 Wiki 原始证据生成回答", wait_seconds=0)
+        update(progress=65, phase="生成回答", detail=detail, wait_seconds=0)
 
     def on_switch(_replacement, notice):
         update(failover_notice=notice, wait_seconds=0)
@@ -469,7 +484,9 @@ def _run_search_job(job_id, reasoning, request, provider, token) -> None:
     except Exception as exc:
         if isinstance(exc, PermissionError):
             message = "模型尚未获准读取内部 Wiki，请选择获准处理内部数据的模型"
-        elif isinstance(exc, (OperationCancelled, WikiNoEvidenceError)):
+        elif _invalid_model_json(exc):
+            message = _INVALID_SEARCH_JSON
+        elif isinstance(exc, (OperationCancelled, ValueError)):
             message = str(exc)
         else:
             message = friendly_model_error(exc, fallback="知识检索未完成，请稍后重试或选择其他模型。")

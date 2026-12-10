@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 import os
 from pathlib import Path
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.container import get_container
+from app.domain.knowledge import KnowledgeHit
 from app.main import app
 from app.services.ai.cancellation import current_token
 from app.services.ai.gateway import ModelRequestTimeout
@@ -60,6 +63,55 @@ def test_async_search_model_failure_is_friendly(search_source, monkeypatch):
     failed = wait_search_job(client, started.json())
     assert failed["status"] == "failed" and failed["result"] is None
     assert "模型响应超时" in failed["error"] and "private" not in failed["error"]
+
+
+@pytest.mark.parametrize("failure", ["index", "chunk_id", "json_decode", "json_runtime"])
+@pytest.mark.parametrize("recover", [True, False])
+def test_async_search_retries_invalid_answer_with_original_evidence(search_source, monkeypatch, failure, recover):
+    client, container = search_source
+    hits = [KnowledgeHit(
+        chunk_id="real", document_id="doc", title="标题", heading_path=(), excerpt="原文",
+        score=1, retrieval_reasons=("fts",), source_path="a.md", start_line=1, end_line=2,
+        declared_updated_at=None, original_references=(),
+    )]
+    context = {"overview.md": "Wiki 总览"}
+    gather = Mock(return_value=(hits, {"agent_context": context}))
+    monkeypatch.setattr(container.wiki_reasoning, "gather", gather)
+    answer = Mock(wraps=container.wiki_reasoning.answer)
+    monkeypatch.setattr(container.wiki_reasoning, "answer", answer)
+    valid = {"answer": "核验通过。[证据1]", "evidence_chunk_ids": ["real"]}
+    invalid = {
+        "index": {**valid, "answer": "越界引用。[证据2]"},
+        "chunk_id": {**valid, "evidence_chunk_ids": ["fabricated", "real"]},
+        "json_decode": json.JSONDecodeError("https://private.example/api?key=secret", "bad", 0),
+        "json_runtime": RuntimeError("大模型没有返回有效 JSON"),
+    }[failure]
+    trace = {"provider": "fixture", "model": "fixture"}
+    first_response = invalid if isinstance(invalid, Exception) else (invalid, trace)
+    complete = Mock(side_effect=[first_response, (valid, trace) if recover else first_response])
+    monkeypatch.setattr(container.ai, "complete_json", complete)
+
+    started = client.post("/api/knowledge/search/start", json={"source_id": "wiki", "query": "测试问题"})
+    assert started.status_code == 200
+    job = wait_search_job(client, started.json())
+    assert gather.call_count == 1
+    assert answer.call_count == complete.call_count == 2
+    for call in answer.call_args_list:
+        assert call.args[1] is hits and call.kwargs["agent_context"] is context
+    first, second = complete.call_args_list
+    assert second.args[1] == first.args[1]
+    assert "逐字复制实际存在的 chunk_id" in second.args[0]
+    if recover:
+        assert job["status"] == "completed"
+        assert job["result"]["answer"] == valid["answer"]
+        assert [hit["chunk_id"] for hit in job["result"]["hits"]] == ["real"]
+    else:
+        expected = (
+            "大模型未返回有效的 JSON 格式检索结果，请重试或换用其他模型。"
+            if failure.startswith("json") else "大模型引用了不存在的 Wiki 证据，请重试"
+        )
+        assert job["status"] == "failed" and job["result"] is None
+        assert job["detail"] == job["error"] == expected
 
 
 def test_async_search_cancel_reaches_model_token(search_source, monkeypatch):

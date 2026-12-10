@@ -182,12 +182,13 @@ export default function StudioView({ kind, sources, project, transferred, onRevi
       </form>
       <section className="card studio-result" aria-label={t("任务结果")}>
         <h2>{t(kind === "compose" ? "撰写结果" : "审核结果")}</h2>
+        {draft?.length_notice && <p className="studio-length-notice" role="status">{uiMessage(draft.length_notice)}</p>}
         {message && <p role="alert">{uiMessage(message)}</p>}
         {!job && <p className="studio-empty">{t(kind === "compose" ? "成稿和 Wiki 引用将在此显示。" : "审核意见和对照依据将在此显示。")}</p>}
         {job && <div className="studio-progress">
           <div className="section-title"><strong>{uiMessage(job.phase)}</strong><span>{job.provider?.name} · {job.progress}%</span></div>
           <progress max={100} value={job.progress} aria-label={t("任务进度")} />
-          <p role="status">{uiMessage(job.detail)}</p>
+          {job.detail !== draft?.length_notice && <p role="status">{uiMessage(job.detail)}</p>}
           {job.failover_notice && job.failover_notice !== job.detail && <p role="status">{job.failover_notice}</p>}
           {job.status === "running" && <>
             <ModelWait seconds={job.wait_seconds} canPause />
