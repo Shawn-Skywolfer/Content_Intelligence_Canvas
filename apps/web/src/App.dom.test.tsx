@@ -2,7 +2,7 @@ import { beforeEach as resetTestLanguage } from "vitest";
 import { setLocale as setTestLocale } from "./i18n";
 resetTestLanguage(() => setTestLocale("zh-CN"));
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { api } from "./api";
@@ -31,7 +31,7 @@ const run: ResearchRun = {
   created_at: "2026-09-23T00:00:00Z", completed_at: "2026-09-23T00:02:00Z",
 };
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); window.history.replaceState(null, "", "/"); });
 
 const wikiSources: Source[] = [
   { id: "cooling", name: "液冷 Wiki", connector_type: "local_vault", root_path: "/cooling", enabled: true, parse_status: "pending" },
@@ -40,6 +40,27 @@ const wikiSources: Source[] = [
 ];
 
 describe("项目知识库与托管设置", () => {
+  it("仅展示核心导航与设置，并将旧撰写和审核链接返回项目", async () => {
+    vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+    vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: false, server_mode: true });
+    vi.spyOn(api, "listProjects").mockResolvedValue([]);
+    vi.spyOn(api, "listSources").mockResolvedValue([]);
+    window.history.replaceState(null, "", "/#/compose");
+    const view = render(<App />);
+    const nav = within(view.getByRole("navigation", { name: "主要导航" }));
+    expect(nav.getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+      .toEqual(["项目", "快速研究", "内容白板", "内容资产", "设置"]);
+    expect(await view.findByLabelText("研究主题")).toBeTruthy();
+    expect(window.location.hash).toBe("");
+
+    fireEvent.click(nav.getByRole("button", { name: "内容资产" }));
+    expect(await view.findByText("请先选择项目")).toBeTruthy();
+    window.history.replaceState(null, "", "/#review");
+    fireEvent(window, new HashChangeEvent("hashchange"));
+    expect(await view.findByLabelText("研究主题")).toBeTruthy();
+    expect(window.location.hash).toBe("");
+  });
+
   it("创建时绑定 Wiki，快速研究默认使用项目 Wiki 并允许切换绑定", async () => {
     vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
     vi.spyOn(api, "knowledgePolicy").mockResolvedValue({ admin_managed_knowledge: true, server_mode: true });

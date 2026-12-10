@@ -17,6 +17,10 @@ import {
 
 type View = "home" | "research" | "canvas" | "content" | "compose" | "review" | "settings";
 
+const SHOW_STUDIO_WORKBENCHES = false;
+const isStudioView = (view: string): view is "compose" | "review" => view === "compose" || view === "review";
+const studioViewFromHash = (hash: string) => hash.match(/^#\/?(compose|review)(?:[/?].*)?$/)?.[1];
+
 const NAV: Array<{ id: View; label: string; icon: string }> = [
   { id: "home", label: "项目", icon: "项" },
   { id: "research", label: "快速研究", icon: "研" },
@@ -154,11 +158,19 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
 
   const activeProject = projects.find((item) => item.id === projectId) ?? null;
   useEffect(() => {
-    function showLinkedSettings() {
-      if (window.location.hash === "#/settings") void navigate("settings");
+    function showLinkedView() {
+      const hash = window.location.hash;
+      const target = studioViewFromHash(hash);
+      if (target && isStudioView(target)) {
+        window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+        void navigate(target);
+      } else if (hash === "#/settings") {
+        void navigate("settings");
+      }
     }
-    window.addEventListener("hashchange", showLinkedSettings);
-    return () => window.removeEventListener("hashchange", showLinkedSettings);
+    if (studioViewFromHash(window.location.hash)) showLinkedView();
+    window.addEventListener("hashchange", showLinkedView);
+    return () => window.removeEventListener("hashchange", showLinkedView);
   });
   useEffect(() => { try { window.localStorage.setItem("cic.sidebar.collapsed", String(sidebarCollapsed)); } catch { /* 私密窗口仍可折叠 */ } }, [sidebarCollapsed]);
 
@@ -269,7 +281,8 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     catch (error) { setStatus(t("切换项目前保存失败：{0}", errorText(error))); }
   }
 
-  async function navigate(target: View) {
+  async function navigate(requested: View) {
+    const target = !SHOW_STUDIO_WORKBENCHES && isStudioView(requested) ? "home" : requested;
     try {
       if (target === "canvas" && projectId) { await openCanvas(projectId); return; }
       if (target === "research") { await openResearch(); return; }
@@ -327,7 +340,7 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     if (view === "research") return <ResearchView key={projectId} onConfigureSources={() => { void navigate("settings"); }} sources={sources} project={activeProject} busy={busy} setBusy={setBusy} setStatus={setStatus} beforeRun={flushCanvas} onProjectChanged={updateProjectInList} onBriefChanged={(updated) => { updateProjectInList(updated); installCanvas(null); setDirty(false); }} onDone={async (nodeIds) => { await flushCanvas(); await refreshCanvas(true); setSelectedIds(nodeIds); setView("canvas"); }} />;
     if (view === "canvas") return canvasError ? <div className="canvas-recovery"><strong>{t("白板加载失败")}</strong><p>{uiMessage(canvasError)}</p><button className="primary" onClick={() => { void refreshCanvas().catch((error) => setCanvasError(errorText(error))); }}>{t("重新读取白板")}</button></div> : <CanvasErrorBoundary key={projectId} onRetry={refreshCanvas}><CanvasView project={activeProject} sources={sources} onProjectChanged={updateProjectInList} canvas={canvas} selectedIds={selectedIds} setSelectedIds={setSelectedIds} onChange={changeCanvas} onRefresh={refreshCanvas} beforeGenerate={flushCanvas} setStatus={setStatus} /></CanvasErrorBoundary>;
     if (view === "content") return <AssetView project={activeProject} assets={assets} onChanged={() => refreshCanvas(true)} onOpenNode={(id) => { setSelectedIds([id]); void openCanvas(projectId); }} setStatus={setStatus} />;
-    if (view === "compose" || view === "review") return <StudioView key={view} kind={view} sources={sources} project={activeProject}
+    if (SHOW_STUDIO_WORKBENCHES && isStudioView(view)) return <StudioView key={view} kind={view} sources={sources} project={activeProject}
       transferred={view === "review" ? transferred : undefined}
       onReview={(value) => { setTransferred(value); void navigate("review"); }} beforeBoard={flushCanvas}
       onBoard={async (id) => { await openCanvas(projectId); setSelectedIds([id]); }} />;
@@ -348,7 +361,7 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     <aside className="sidebar" id="global-sidebar">
       <div className="sidebar-tools"><label className="language-switch"><span aria-hidden="true">◎</span><select aria-label="Language / 界面语言" value={locale} onChange={(event) => onLocaleChange(event.target.value as Locale)}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label><button type="button" className="sidebar-toggle" aria-label={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} title={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed((value) => !value)}><span aria-hidden="true">{sidebarCollapsed ? "»" : "«"}</span></button></div>
       <div className="brand"><span className="brand-mark">{t("智")}</span><div><strong>{t("内容智能工作台")}</strong></div></div>
-      <nav aria-label={t("主要导航")}>{NAV.filter((item) => item.id !== "settings" || !systemPolicy?.admin_managed_settings).map((item) => <button data-usage-action={`nav_${item.id}`} aria-label={t(item.label)} title={sidebarCollapsed ? t(item.label) : undefined} className={view === item.id ? "active" : ""} key={item.id} onClick={() => { if (item.id === "review") setTransferred(undefined); void navigate(item.id); }}>
+      <nav aria-label={t("主要导航")}>{NAV.filter(({ id }) => (SHOW_STUDIO_WORKBENCHES || !isStudioView(id)) && (id !== "settings" || !systemPolicy?.admin_managed_settings)).map((item) => <button data-usage-action={`nav_${item.id}`} aria-label={t(item.label)} title={sidebarCollapsed ? t(item.label) : undefined} className={view === item.id ? "active" : ""} key={item.id} onClick={() => { if (item.id === "review") setTransferred(undefined); void navigate(item.id); }}>
         <span aria-hidden="true">{getLocale() === "en" ? ({ home: "P", research: "R", canvas: "C", content: "L", compose: "W", review: "V", settings: "S" }[item.id]) : item.icon}</span><b>{t(item.label)}</b>
       </button>)}</nav>
       <div className="sidebar-project">

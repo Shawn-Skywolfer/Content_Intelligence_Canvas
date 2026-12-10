@@ -14,6 +14,7 @@ const uploadSelector = 'input[type="file"][accept=".zip"]';
 const actionTimeout = 30_000;
 const brief = '面向内部技术团队，使用简体中文，结论以 Wiki 可追溯证据为依据；禁止编造数字、案例和引文。';
 const taskInstruction = '提炼两条简短的技术判断，说明适用条件，并指出证据不足之处。';
+const videoInstruction = '生成完整的 5 分钟（300 秒）视频脚本。按时间段写出开场钩子、分镜画面、完整口播、字幕和结尾行动引导，并标注 Wiki 依据。';
 const fallbackQuery = '储能系统的关键技术、应用场景和安全约束有哪些？';
 const require = createRequire(import.meta.url);
 
@@ -30,7 +31,7 @@ const help = `用法：node scripts/smoke_live_e2e.mjs --url <部署入口> [选
   --admin-password <pass>          CIC_ADMIN_PASSWORD，托管上传与配置验收所需
   --admin-user <user>              CIC_ADMIN_USERNAME，默认 Admin
   --managed-mode auto|open|managed 默认 auto；open 走旧版开放入口
-  --skip-studio                    仅运行知识检索、研究和白板流程
+  --skip-studio                    即使部署仍显示撰写入口，也跳过撰写与审核
   --refresh-timeout <秒>           默认 300
   --task-timeout <秒>              检索、快速研究、白板和 Studio 各轮任务上限，默认 600
   --search-query <问题>            默认从 Wiki 领域或通用储能问题构造
@@ -248,7 +249,7 @@ function markdownReport(report) {
     ...report.diagnostics.map(item => item.file ? `- [${item.file}](${item.file})` : `- ${cell(item.error)}`), ''].join('\n');
 }
 
-export async function run(options, { afterStudio } = {}) {
+export async function run(options, { afterVideo } = {}) {
   const started = new Date();
   const runId = `${started.toISOString().replace(/[-:.]/g, '')}-${randomUUID().slice(0, 8)}`;
   const out = options.outDir ? resolve(options.outDir) : await mkdtemp(join(tmpdir(), 'cic-live-smoke-'));
@@ -263,11 +264,12 @@ export async function run(options, { afterStudio } = {}) {
   const names = { source: `[AUTOTEST-Wiki-${runId}]`, project: `[AUTOTEST-项目-${runId}]`, provider: `[AUTOTEST-Model-${runId}]` };
   const ids = {};
   const attempted = {};
-  let browser, context, page, apiBase, previousProvider, outputJob, apiOrigin;
+  let browser, context, page, apiBase, previousProvider, apiOrigin;
   let refreshJob, searchJob, researchJob, testedProvider;
   let wikiName = names.source;
   let systemPolicy, knowledgePolicy, adminToken, useAdmin;
   const studioJobs = new Set();
+  const magicPath = id => '/api/magic/jobs/' + part(id);
   const settingsPath = path => '/api' + (adminToken ? '/admin' : '') + path;
   const sourcePath = () => settingsPath('/knowledge-sources');
   const studioPath = id => '/api/studio/jobs/' + part(id);
@@ -371,20 +373,93 @@ export async function run(options, { afterStudio } = {}) {
     return owned;
   }
 
-  async function exportMagicLog() {
-    if (!outputJob && attempted.magic) {
-      const jobs = await api(`/api/projects/${part(ids.project)}/magic/jobs`);
-      assert(jobs.length, '服务器尚未返回本项目的白板任务 ID');
-      assert(jobs.length === 1, '本项目出现多个白板任务，无法识别本次任务');
-      [outputJob] = jobs;
+  async function startMagic(input, instruction, { video = false, providerId } = {}) {
+    const copilot = page.locator('.ai-copilot');
+    const select = name => copilot.locator('label').filter({ hasText: name }).locator('select');
+    await select('新节点类型').selectOption(video ? 'output' : 'insight');
+    if (video) {
+      await select('内容输出形态').selectOption('video_script');
+      await field('目标时长（秒）').fill('300');
+    } else {
+      await page.getByLabel(/检索网络资料/).setChecked(false);
     }
-    if (!outputJob) return;
-    const id = jobId(outputJob);
-    const payload = await api(`/api/magic/jobs/${part(id)}/logs/export?format=json`);
-    assert(payload.task?.job_id === id && Array.isArray(payload.logs), '白板任务日志格式错误');
-    const file = `${id}-log.json`;
-    await writeFile(join(out, file), JSON.stringify(redact(payload), null, 2) + '\n');
-    report.diagnostics.push({ file, job_id: id });
+    await field(video ? '正向 Prompt（要做的事情）' : '处理要求').fill(instruction);
+    const model = providerId ?? (options.reuseWiki ? testedProvider : undefined);
+    if (model) await copilot.locator('.task-model-picker select').selectOption(model);
+    const job = await (await uiResponse(`/api/projects/${part(ids.project)}/magic/start`, () => {
+      attempted.magic = true;
+      return button(video ? '生成内容输出节点' : 'AI 加工并生成下游节点').click();
+    })).json();
+    assert.deepEqual(job.node_ids, [input.id], '白板任务未使用指定的单个节点');
+    if (video) {
+      assert.equal(job.request?.output_type, 'output');
+      assert.equal(job.request?.format, 'video_script');
+      assert.equal(job.request?.duration_seconds, 300);
+    }
+    return job;
+  }
+
+  async function magicTask(job) {
+    const monitor = page.locator('.canvas-task-monitor');
+    await monitor.waitFor();
+    const expand = monitor.getByRole('button', { name: '展开任务监测', ...exact });
+    if (await expand.isVisible()) await expand.click();
+    return monitor.locator('.canvas-task').filter({ has: field(`选择任务 ${jobId(job)}`) });
+  }
+
+  async function magicResult(initial, label, item) {
+    const task = await magicTask(initial);
+    const id = jobId(initial);
+    const job = await poll(initial, magicPath(id), options.taskTimeout, label);
+    item.details = { job_id: id, status: job.status };
+    if (job.status === 'failed') {
+      await task.and(page.locator('.canvas-task.failed')).waitFor({ timeout: 3000 }).catch(() => {});
+    }
+    return completed(job, label);
+  }
+
+  async function inspectMagicNode(job, result, input, type) {
+    const node = result?.node;
+    assert(result?.used_llm === true && node?.id && node.id !== input.id && node.type === type && nonempty(node.body),
+      '下游节点缺少模型生成正文或类型不正确');
+    const canvas = await api(`/api/projects/${part(ids.project)}/canvas`);
+    const persisted = canvas.nodes.find(item => item.id === node.id);
+    assert(nonempty(persisted?.body) && persisted.metadata?.evidence?.some(item => item.source_id === ids.source),
+      '已保存的下游节点缺少正文或本次 Wiki 的证据');
+    assert(canvas.edges.some(edge => edge.source_node_id === input.id && edge.target_node_id === node.id),
+      '白板未保存上游到下游的连接');
+    assert.equal(persisted.metadata.brief_check?.status, 'passed', '下游节点未通过简报核对');
+    await canvasNode(node.id).waitFor({ state: 'attached' });
+    await (await magicTask(job)).getByRole('button', { name: '定位结果', ...exact }).click();
+    const inspector = page.locator('.inspector');
+    const body = inspector.locator('.inspector-content label').filter({ hasText: /^正文/ }).locator('textarea');
+    assert.equal(await body.inputValue(), persisted.body, '节点检查器未显示本次生成的正文');
+    await inspector.getByRole('heading', { name: '证据', ...exact }).waitFor();
+    const evidence = inspector.locator('.wiki-evidence').nth(persisted.metadata.evidence.findIndex(item => item.source_id === ids.source));
+    await evidence.locator('summary').click();
+    const original = await (await uiResponse('/api/knowledge/original', () => evidence.getByRole('button',
+      { name: '查看完整 Wiki 原始词条', ...exact }).click())).json();
+    assert(original.source_id === ids.source && nonempty(original.path) && nonempty(original.text),
+      '节点检查器未读取本次 Wiki 的完整原文');
+    await evidence.locator('.wiki-original').waitFor();
+    return { node: persisted, original };
+  }
+
+  async function exportMagicLogs() {
+    const jobs = await api(`/api/projects/${part(ids.project)}/magic/jobs`);
+    assert(jobs.length, '服务器尚未返回本项目的白板任务 ID');
+    for (const job of jobs) {
+      const id = jobId(job);
+      try {
+        const payload = await api(magicPath(id) + '/logs/export?format=json');
+        assert(payload.task?.job_id === id && Array.isArray(payload.logs), '白板任务日志格式错误');
+        const file = `${id}-log.json`;
+        await writeFile(join(out, file), JSON.stringify(redact(payload), null, 2) + '\n');
+        report.diagnostics.push({ file, job_id: id });
+      } catch (error) {
+        report.diagnostics.push({ error: redact(`导出白板任务 ${id} 日志失败 · ${error.message}`) });
+      }
+    }
   }
 
   async function studioStart(path, name) {
@@ -696,7 +771,7 @@ export async function run(options, { afterStudio } = {}) {
         })).json();
         assert(saved.id && saved.name === names.project && saved.brief === brief, '项目名称或简报未正确保存');
         ids.project = saved.id;
-        if (!options.skipStudio || bindsWiki) assert(saved.default_source_id === ids.source && saved.source_ids?.length === 1
+        if (bindsWiki) assert(saved.default_source_id === ids.source && saved.source_ids?.length === 1
           && saved.source_ids[0] === ids.source, '项目未单独绑定本次选定的 Wiki');
         await field('内部知识源').selectOption(ids.source);
         await field('研究发现数量').fill('3');
@@ -712,58 +787,55 @@ export async function run(options, { afterStudio } = {}) {
         await page.locator('.react-flow').waitFor({ state: 'visible' });
         item.details = { name: names.project, id: ids.project, job_id: researchJob.job_id, nodes: result.nodes.length };
       });
+      let insightJob, insight, videoJob, video;
       await step('白板 AI 共创与简报核对', 'canvas', async item => {
         await page.keyboard.press('Escape'); // Research may select every generated node.
         await canvasNode(input.id).click();
-        await page.locator('.ai-copilot label').filter({ hasText: '新节点类型' }).locator('select').selectOption('insight');
-        await page.getByLabel(/检索网络资料/).setChecked(false);
-        await field('处理要求').fill(taskInstruction);
-        if (options.reuseWiki) await page.locator('.ai-copilot .task-model-picker select').selectOption(testedProvider);
-        outputJob = await (await uiResponse(`/api/projects/${part(ids.project)}/magic/start`, () => {
-          attempted.magic = true;
-          return button('AI 加工并生成下游节点').click();
-        })).json();
-        const id = jobId(outputJob);
-        assert(outputJob.node_ids?.length === 1 && outputJob.node_ids[0] === input.id,
-          '白板任务未使用指定的单个研究节点');
-        const monitor = page.locator('.canvas-task-monitor');
-        await monitor.waitFor();
-        if (await monitor.getByRole('button', { name: '展开任务监测', ...exact }).isVisible()) {
-          await monitor.getByRole('button', { name: '展开任务监测', ...exact }).click();
-        }
-        const task = monitor.locator('.canvas-task').filter({ has: field(`选择任务 ${id}`) });
-        outputJob = await poll(outputJob, `/api/magic/jobs/${id}`, options.taskTimeout, '白板 AI 任务');
-        item.details = { job_id: id, status: outputJob.status };
-        if (outputJob.status === 'failed') {
-          await task.and(page.locator('.canvas-task.failed')).waitFor({ timeout: 3000 }).catch(() => {});
-        }
-        const result = completed(outputJob, '白板 AI 任务');
-        const node = result?.node;
-        assert(result?.used_llm === true && node?.id && node.id !== input.id && nonempty(node.body), '下游节点缺少模型生成正文');
-        const canvas = await api(`/api/projects/${part(ids.project)}/canvas`);
-        const persisted = canvas.nodes.find(item => item.id === node.id);
-        assert(nonempty(persisted?.body) && persisted.metadata?.evidence?.length, '已保存的下游节点缺少正文或证据');
-        assert(canvas.edges.some(edge => edge.source_node_id === input.id && edge.target_node_id === node.id),
-          '白板未保存上游到下游的连接');
-        assert(persisted.metadata.brief_check?.status === 'passed', '下游节点未通过简报核对');
-        await canvasNode(node.id).waitFor({ state: 'attached' });
-        await task.getByRole('button', { name: '定位结果', ...exact }).click();
-        const inspector = page.locator('.inspector');
-        const body = inspector.locator('.inspector-content label').filter({ hasText: /^正文/ }).locator('textarea');
-        assert((await body.inputValue()) === persisted.body,
-          '节点检查器未显示本次生成的正文');
-        await inspector.getByRole('heading', { name: '证据', ...exact }).waitFor();
-        const evidence = inspector.locator('.wiki-evidence').first();
-        await evidence.locator('summary').click();
-        const original = await (await uiResponse('/api/knowledge/original', () => evidence.getByRole('button',
-          { name: '查看完整 Wiki 原始词条', ...exact }).click())).json();
-        assert(original.source_id === ids.source && nonempty(original.path) && nonempty(original.text),
-          '节点检查器未读取本次 Wiki 的完整原文');
-        await evidence.locator('.wiki-original').waitFor();
-        item.details = { ...item.details, node_id: node.id, evidence: persisted.metadata.evidence.length,
-          brief_check: persisted.metadata.brief_check.status };
+        insightJob = await startMagic(input, taskInstruction);
+        const result = await magicResult(insightJob, '白板 AI 任务', item);
+        ({ node: insight } = await inspectMagicNode(insightJob, result, input, 'insight'));
+        item.details = { ...item.details, node_id: insight.id, evidence: insight.metadata.evidence.length,
+          brief_check: insight.metadata.brief_check.status };
       });
-      if (!options.skipStudio) {
+      await step('生成 5 分钟视频脚本与回查 Wiki 原文', 'video', async item => {
+        videoJob = await startMagic(insight, videoInstruction, { video: true });
+        const result = await magicResult(videoJob, '5 分钟视频脚本', item);
+        video = await inspectMagicNode(videoJob, result, insight, 'output');
+        assert.equal(video.node.metadata.format, 'video_script');
+        item.details = { ...item.details, node_id: video.node.id, output_type: video.node.type,
+          format: video.node.metadata.format, duration_seconds: videoJob.request.duration_seconds,
+          body_characters: video.node.body.length, evidence: video.node.metadata.evidence.length,
+          verified_chunk_id: video.original.chunk_id, brief_check: video.node.metadata.brief_check.status };
+      });
+      await step('保存并打开视频脚本内容资产', 'asset', async item => {
+        const path = `/api/projects/${part(ids.project)}/nodes/${part(video.node.id)}/save-asset`;
+        const { asset, node } = await (await uiResponse(path, () => button('保存到内容资产').click())).json();
+        assert(asset?.id && node?.id === video.node.id && node.metadata?.asset_id === asset.id && asset.format === 'video_script' &&
+          asset.body === video.node.body && asset.evidence?.some(item => item.source_id === ids.source),
+        '内容资产未保存本次视频脚本与 Wiki 证据');
+        await button('更新内容资产').waitFor();
+        await button('内容资产').click();
+        const card = page.locator('.asset-card').filter({ has: page.getByRole('heading', { name: asset.title, ...exact }) });
+        await card.locator('.asset-summary').click();
+        const markdown = card.locator('.asset-markdown');
+        await markdown.waitFor();
+        assert(nonempty(await markdown.innerText()), '内容资产未显示脚本正文');
+        await card.getByRole('button', { name: '查看白板节点', ...exact }).waitFor();
+        item.details = { asset_id: asset.id, node_id: node.id, format: asset.format, body_opened: true };
+      });
+      if (afterVideo) await step('白板手动换模型与继承上下文续跑', 'resume', item =>
+        afterVideo({ page, api, uiResponse, startMagic, magicTask, magicResult, inspectMagicNode,
+          magicPath, videoJob, video, insightJob, insight, item }));
+
+      let studioAvailable;
+      await step('检查撰写与审核入口', 'studio-nav', async item => {
+        const nav = page.getByRole('navigation', { name: '主要导航', ...exact });
+        studioAvailable = await nav.getByRole('button', { name: '内容撰写', ...exact }).isVisible();
+        const reviewAvailable = await nav.getByRole('button', { name: '内容审核', ...exact }).isVisible();
+        assert.equal(reviewAvailable, studioAvailable, '撰写与审核入口的可见性不一致');
+        item.details = { studio_available: studioAvailable, studio_skipped: !studioAvailable || options.skipStudio };
+      });
+      if (studioAvailable && !options.skipStudio) {
         let draft, selectedProvider;
         await step('内容撰写、Wiki 引用与保存白板', 'compose', async item => {
           const models = await availableModels();
@@ -829,8 +901,6 @@ export async function run(options, { afterStudio } = {}) {
           assert.equal(await download.failure(), null);
           item.details = { job_id: revise.job_id, markdown_downloaded: true };
         });
-        if (afterStudio) await step('DOCX 审核与手动换模型续跑', 'resume', () =>
-          afterStudio({ page, api, studioStart, studioResult, verifyDraft, uiResponse, sourceName: wikiName }));
       }
     }
   } catch (error) {
@@ -838,7 +908,7 @@ export async function run(options, { afterStudio } = {}) {
   } finally {
     if (report.issues.length || report.steps.some(item => item.status === 'failed' || item.screenshot_error)) {
       if (attempted.magic) {
-        try { await exportMagicLog(); }
+        try { await exportMagicLogs(); }
         catch (error) { report.diagnostics.push({ error: redact(`导出白板任务日志失败 · ${error.message}`) }); }
       }
       for (const id of studioJobs) {
@@ -888,8 +958,8 @@ export async function run(options, { afterStudio } = {}) {
             if (!project) return '无本次项目';
             if (attempted.magic) {
               const jobs = await api(`/api/projects/${part(project.id)}/magic/jobs`);
-              for (const job of jobs.filter(job => job.status === 'running' && job.job_id === outputJob?.job_id)) {
-                await api(`/api/magic/jobs/${jobId(job)}/cancel`, { method: 'POST' });
+              for (const job of jobs.filter(job => job.status === 'running' || job.status === 'paused')) {
+                await api(magicPath(jobId(job)) + '/cancel', { method: 'POST', allow409: true });
               }
             }
             if (attempted.research && !researchJob) throw new Error('研究提交结果不明，待确认任务已结束后删除');

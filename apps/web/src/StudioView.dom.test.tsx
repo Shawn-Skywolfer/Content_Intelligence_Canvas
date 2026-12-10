@@ -149,8 +149,8 @@ it("托管模式隐藏设置导航，直接访问设置时显示管理员入口"
   render(<App />);
   expect(await screen.findByText("系统配置已由管理员托管，请前往管理后台。")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
-  expect(screen.getByRole("button", { name: "内容撰写" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "内容审核" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "内容撰写" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "内容审核" })).toBeNull();
   expect(screen.getByLabelText("Language / 界面语言")).toBeTruthy();
   expect(technicalSettings).not.toHaveBeenCalled();
 });
