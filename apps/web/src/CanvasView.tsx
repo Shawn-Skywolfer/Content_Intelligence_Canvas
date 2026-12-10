@@ -285,8 +285,8 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   canvas: CanvasData | null;
   selectedIds: string[];
   setSelectedIds: (ids: string[]) => void;
-  onChange: (canvas: CanvasData) => void;
-  onRefresh: (skipPendingSave?: boolean) => Promise<void>;
+  onChange: (canvas: CanvasData, applyToCurrent?: (current: CanvasData) => CanvasData) => void;
+  onRefresh: () => Promise<void>;
   beforeGenerate?: () => Promise<void>;
   setStatus: (value: string) => void;
 }) {
@@ -346,6 +346,7 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
   const onExpand = useCallback((id: string) => setExpandedNodeId(id), []);
   const refreshJobsRef = useRef(onRefresh);
   const statusJobsRef = useRef(setStatus);
+  const taskActionRevision = useRef(0);
   refreshJobsRef.current = onRefresh;
   statusJobsRef.current = setStatus;
   useEffect(() => {
@@ -353,9 +354,10 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     let active = true;
     const projectId = project.id;
     const poll = async () => {
+      const revision = taskActionRevision.current;
       try {
         const jobs = await api.listMagicJobs(projectId);
-        if (!active) return;
+        if (!active || revision !== taskActionRevision.current) return;
         setMagicJobs(jobs.filter((job) => !deletedJobIdsRef.current.has(job.job_id)));
         const finished = jobs.filter((job) => job.status === "completed" && !completedJobsRef.current.has(job.job_id));
         finished.forEach((job) => completedJobsRef.current.add(job.job_id));
@@ -452,11 +454,20 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
       const result = await api.summarizeNode(projectId, node.id, force);
       const current = boardRef.current;
       if (mountedRef.current && current?.project_id === projectId && result.summary) {
-        const next = { ...current, nodes: current.nodes.map((item) =>
-          item.id === node.id && item.title === result.title && item.body === result.body
-            ? { ...item, summary: result.summary, summary_model: result.summary_model } : item) };
-        boardRef.current = next;
-        onChangeRef.current(next);
+        const applySummary = (board: CanvasData) => {
+          const index = board.nodes.findIndex((item) => item.id === node.id && item.title === result.title && item.body === result.body);
+          if (index < 0) return board;
+          const item = board.nodes[index];
+          if (item.summary === result.summary && item.summary_model === result.summary_model) return board;
+          const nodes = [...board.nodes];
+          nodes[index] = { ...item, summary: result.summary, summary_model: result.summary_model };
+          return { ...board, nodes };
+        };
+        const next = applySummary(current);
+        if (next !== current) {
+          boardRef.current = next;
+          onChangeRef.current(next, applySummary);
+        }
       }
     } catch (error) {
       summaryBlockedRef.current = true;
@@ -825,7 +836,7 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
         magicType, magicNegativePrompt, WEB_SEARCH_TYPES.has(magicType) && webSearch, contentFormat, contentFormat === "video_script" ? Number(contentDuration) : 90, upstreamDepth] as const;
       const job = await (modelId ? api.startMagic(...values, modelId) : api.startMagic(...values));
       setMagicJobs((current) => [job, ...current.filter((item) => item.job_id !== job.job_id)]);
-      await onRefresh(true);
+      await onRefresh();
       setStatus(t("已启动生成任务：{0}", job.job_id));
       setDrafts((current) => { const next = { ...current }; delete next[submittedDraftKey]; return next; });
     } catch (error) { setStatus(errorText(error)); } finally { setSubmittingMagic(false); }
@@ -836,6 +847,8 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     if (action === "resume" && !values && !original?.request?.instruction) {
       setTaskDetailId(jobId); setTaskMessage(t("旧版任务没有保存 Prompt，请在详情中补充创作要求再重试。")); return;
     }
+    // 丢弃在任务操作前或操作期间发出的旧轮询，避免覆盖操作结果。
+    taskActionRevision.current += 1;
     setTaskOperations((current) => [...current, jobId]);
     try {
       if (action === "resume" && values?.provider_id && original?.status === "running") {
@@ -847,7 +860,10 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
       const message = action === "pause" ? t("任务已暂停，继续时会重新执行模型调用") : action === "cancel" ? t("任务已取消") : t("任务已重新启动，正在继承已有上下文");
       setTaskMessage(message); setStatus(message);
     } catch (error) { const message = t("任务操作失败：{0}", errorText(error)); setTaskMessage(message); setStatus(message); }
-    finally { setTaskOperations((current) => current.filter((id) => id !== jobId)); }
+    finally {
+      taskActionRevision.current += 1;
+      setTaskOperations((current) => current.filter((id) => id !== jobId));
+    }
   }
 
   async function deleteTask(job: MagicJob) {
@@ -886,7 +902,8 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
     try {
       if (beforeGenerate) await beforeGenerate(); else await api.saveCanvas(activeProject.id, boardRef.current);
       const result = await api.saveNodeAsAsset(activeProject.id, primary.id);
-      setStatus(result.message); await onRefresh(true); setSelectedIds([primary.id]);
+      setStatus(result.message);
+      await onRefresh();
     } catch (error) { setStatus(errorText(error)); } finally { setBusy(false); }
   }
 

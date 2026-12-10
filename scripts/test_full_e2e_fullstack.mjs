@@ -73,6 +73,7 @@ async function configureManaged(stack) {
     assert.equal(policy.admin_managed_knowledge, true);
     await button(page, '返回工作台').click();
     const nav = page.getByRole('navigation', { name: '主要导航', ...exact });
+    await nav.waitFor();
     await nav.getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
     assert.deepEqual(await nav.getByRole('button').evaluateAll(items => items.map(item => item.getAttribute('aria-label'))),
       ['项目', '快速研究', '内容白板', '内容资产']);
@@ -162,6 +163,9 @@ test('managed Chromium flow covers video asset, failover, and manual contextual 
         assert.deepEqual(calls[0].data, calls[1].data, 'Resume must inherit the same input and Wiki evidence');
         item.details = { ...item.details, attempts: resumed.attempt, inherited_stage: resumed.stage_completed,
           resumed_provider: resumed.provider.model_name, failover_provider: switched.provider.model_name };
+        // Stop the board's polling and summary requests before cleanup deletes the project.
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await label(page, '研究主题').waitFor();
       },
     });
     const report = JSON.parse(await readFile(join(outDir, 'report.json'), 'utf8'));

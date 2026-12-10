@@ -1,6 +1,6 @@
 import InfoTip from "./InfoTip";
 import { t, labels, useLocale, getLocale, setLocale, uiMessage, type Locale } from "./i18n";
-import { Component, ErrorInfo, FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useRef, useState } from "react";
+import { Component, ErrorInfo, FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import MarkdownContent from "./MarkdownContent";
 import CanvasView from "./CanvasView";
 import AssetView from "./AssetView";
@@ -143,6 +143,12 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
   const [canvas, setCanvas] = useState<CanvasData | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [assets, setAssets] = useState<ContentAsset[]>([]);
+  const assetReadSequence = useRef(0);
+  const refreshAssets = useCallback(async (id: string) => {
+    const sequence = ++assetReadSequence.current;
+    const items = await api.listAssets(id);
+    if (projectRef.current === id && sequence === assetReadSequence.current) setAssets(items);
+  }, []);
   const [status, setStatus] = useState(t("正在连接本地工作台…"));
   const [busy, setBusy] = useState(false);
   const [dirty, setDirtyState] = useState(false);
@@ -157,21 +163,23 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
   const saveInFlight = useRef<Promise<CanvasData> | null>(null);
 
   const activeProject = projects.find((item) => item.id === projectId) ?? null;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   useEffect(() => {
     function showLinkedView() {
       const hash = window.location.hash;
       const target = studioViewFromHash(hash);
       if (target && isStudioView(target)) {
         window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
-        void navigate(target);
+        void navigateRef.current(target);
       } else if (hash === "#/settings") {
-        void navigate("settings");
+        void navigateRef.current("settings");
       }
     }
-    if (studioViewFromHash(window.location.hash)) showLinkedView();
+    showLinkedView();
     window.addEventListener("hashchange", showLinkedView);
     return () => window.removeEventListener("hashchange", showLinkedView);
-  });
+  }, []);
   useEffect(() => { try { window.localStorage.setItem("cic.sidebar.collapsed", String(sidebarCollapsed)); } catch { /* 私密窗口仍可折叠 */ } }, [sidebarCollapsed]);
 
   useEffect(() => {
@@ -207,15 +215,22 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
 
   useEffect(() => {
     if (!projectId) { installCanvas(null); setAssets([]); return; }
-    if (view !== "canvas" && view !== "content") return;
+    if (view !== "canvas") return;
     if (canvas?.project_id === projectId && !canvasError) return;
     let active = true;
     setCanvasError("");
-    Promise.all([api.getCanvas(projectId), api.listAssets(projectId)])
-      .then(([canvasData, assetItems]) => { if (active) { installCanvas(normalizeCanvas(canvasData)); setAssets(assetItems); setSelectedIds([]); setCanvasError(""); } })
+    api.getCanvas(projectId)
+      .then((canvasData) => { if (active) { installCanvas(normalizeCanvas(canvasData)); setSelectedIds([]); setCanvasError(""); } })
       .catch((error) => { if (active) { setCanvasError(errorText(error)); setStatus(t("白板加载失败：{0}", errorText(error))); } });
     return () => { active = false; };
   }, [projectId, view]);
+
+  useEffect(() => {
+    if (!visible || view !== "content" || !projectId) return;
+    let active = true;
+    void refreshAssets(projectId).catch((error) => { if (active) setStatus(errorText(error)); });
+    return () => { active = false; };
+  }, [visible, view, projectId, refreshAssets]);
 
   useEffect(() => {
     if (!dirty || !canvas || !projectId) return;
@@ -226,9 +241,15 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     return () => { if (saveTimer.current) clearTimeout(saveTimer.current); };
   }, [canvas, dirty, projectId]);
 
-  function changeCanvas(next: CanvasData) {
+  function changeCanvas(next: CanvasData, applyToCurrent?: (current: CanvasData) => CanvasData) {
     // 离开项目后的迟到回调不能覆盖当前项目。
     if (projectRef.current !== next.project_id) return;
+    if (applyToCurrent) {
+      const current = canvasRef.current;
+      if (current?.project_id !== next.project_id) return;
+      next = applyToCurrent(current);
+      if (next === current) return;
+    }
     editRevision.current += 1;
     installCanvas(next); setDirty(true);
   }
@@ -251,16 +272,24 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     }
   }
 
-  async function refreshCanvas(skipPendingSave = false) {
-    if (!projectId) return;
+  async function refreshCanvas() {
+    if (!projectId || projectRef.current !== projectId) return;
     ++saveSequence.current;
     // 所有入口共用串行保存，再读取完整图，避免旧定时器在读取后回写。
     await flushCanvas();
+    if (projectRef.current !== projectId) return;
     const revision = editRevision.current;
     const sequence = ++readSequence.current;
-    const [canvasData, assetItems] = await Promise.all([api.getCanvas(projectId), api.listAssets(projectId)]);
-    if (projectRef.current !== projectId || sequence !== readSequence.current || revision !== editRevision.current) return;
-    installCanvas(normalizeCanvas(canvasData)); setAssets(assetItems); setDirty(false); setCanvasError("");
+    const read = api.getCanvas(projectId).then(async (canvasData) => {
+      if (projectRef.current !== projectId || sequence !== readSequence.current) return;
+      if (revision !== editRevision.current) {
+        // 保存返回的完整白板会合入服务端资产关联，并保留刚更新的摘要或本地编辑。
+        await flushCanvas();
+        return;
+      }
+      installCanvas(normalizeCanvas(canvasData)); setDirty(false); setCanvasError("");
+    });
+    await Promise.all([read, refreshAssets(projectId)]);
   }
 
   async function openCanvas(id: string) {
@@ -337,9 +366,9 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
 
   const content = (() => {
     if (view === "home") return <HomeView projects={projects} sources={sources} activeId={projectId} busy={busy} onCreate={createProject} onOpen={openCanvas} onArchive={archiveProject} onDelete={deleteProject} />;
-    if (view === "research") return <ResearchView key={projectId} onConfigureSources={() => { void navigate("settings"); }} sources={sources} project={activeProject} busy={busy} setBusy={setBusy} setStatus={setStatus} beforeRun={flushCanvas} onProjectChanged={updateProjectInList} onBriefChanged={(updated) => { updateProjectInList(updated); installCanvas(null); setDirty(false); }} onDone={async (nodeIds) => { await flushCanvas(); await refreshCanvas(true); setSelectedIds(nodeIds); setView("canvas"); }} />;
+    if (view === "research") return <ResearchView key={projectId} onConfigureSources={() => { void navigate("settings"); }} sources={sources} project={activeProject} busy={busy} setBusy={setBusy} setStatus={setStatus} beforeRun={flushCanvas} onProjectChanged={updateProjectInList} onBriefChanged={(updated) => { updateProjectInList(updated); installCanvas(null); setDirty(false); }} onDone={async (nodeIds) => { await refreshCanvas(); setSelectedIds(nodeIds); setView("canvas"); }} />;
     if (view === "canvas") return canvasError ? <div className="canvas-recovery"><strong>{t("白板加载失败")}</strong><p>{uiMessage(canvasError)}</p><button className="primary" onClick={() => { void refreshCanvas().catch((error) => setCanvasError(errorText(error))); }}>{t("重新读取白板")}</button></div> : <CanvasErrorBoundary key={projectId} onRetry={refreshCanvas}><CanvasView project={activeProject} sources={sources} onProjectChanged={updateProjectInList} canvas={canvas} selectedIds={selectedIds} setSelectedIds={setSelectedIds} onChange={changeCanvas} onRefresh={refreshCanvas} beforeGenerate={flushCanvas} setStatus={setStatus} /></CanvasErrorBoundary>;
-    if (view === "content") return <AssetView project={activeProject} assets={assets} onChanged={() => refreshCanvas(true)} onOpenNode={(id) => { setSelectedIds([id]); void openCanvas(projectId); }} setStatus={setStatus} />;
+    if (view === "content") return <AssetView project={activeProject} assets={assets} onChanged={refreshCanvas} onOpenNode={(id) => { setSelectedIds([id]); void openCanvas(projectId); }} setStatus={setStatus} />;
     if (SHOW_STUDIO_WORKBENCHES && isStudioView(view)) return <StudioView key={view} kind={view} sources={sources} project={activeProject}
       transferred={view === "review" ? transferred : undefined}
       onReview={(value) => { setTransferred(value); void navigate("review"); }} beforeBoard={flushCanvas}
