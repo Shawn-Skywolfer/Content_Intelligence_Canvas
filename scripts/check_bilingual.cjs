@@ -8,6 +8,10 @@ const server=http.createServer((req,res)=>{const target=path.join(root,new URL(r
 let browser;
 (async()=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));browser=await chromium.launch({headless:true, ...(process.env.CIC_BROWSER_EXECUTABLE ? {executablePath:process.env.CIC_BROWSER_EXECUTABLE} : {})});const context=await browser.newContext({locale:'en-US',viewport:{width:1440,height:1000}});const page=await context.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await context.addInitScript(() => {
+   localStorage.setItem('cic.employee_id', '10000001');
+   localStorage.setItem('cic.employee_token', 'employee-fixture');
+ });
  await page.route('**/api/**',async route=>{const p=new URL(route.request().url()).pathname;let value=[];
  if(p==='/api/health')value={status:'ok'};else if(p==='/api/projects')value=[project];else if(p.endsWith('/canvas'))value=canvas;else if(p.endsWith('/security'))value={protect_internal_data:true};else if(p.endsWith('/providers/active'))value={provider_id:null,model_name:null};else if(p.endsWith('/settings/network'))value={network_mode:'auto',proxy_url:'',proxy_username:'',has_proxy_password:false};else if(p.includes('deepseek-web'))value={base_url:'https://api.deepseek.com',count:5,timeout_seconds:30,network_mode:'inherit',search_enabled:false,fetch_enabled:false};else if(p.includes('mcp-search'))value={name:'Tavily',url:'https://example.com/mcp',tool_name:'search',enabled:false,network_mode:'inherit',proxy_url:'',proxy_username:''};await route.fulfill({json:value});});
  await page.goto(`http://127.0.0.1:${server.address().port}/`);await page.getByRole('button',{name:'Create project and explore'}).waitFor();

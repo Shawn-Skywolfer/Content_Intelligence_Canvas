@@ -23,6 +23,18 @@ async function response(page, path, method, trigger) {
   return result.json();
 }
 
+async function loginEmployee(page, employeeId = '10000001') {
+  await label(page, '请输入 8 位数字工号').fill(employeeId);
+  return response(page, '/api/auth/employee/login', 'POST', () => button(page, '登录').click());
+}
+
+async function employeeHeaders(url) {
+  const login = await fetch(url + '/api/auth/employee/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ employee_id: '10000001' }),
+  });
+  return { 'X-Employee-Token': (await login.json()).token };
+}
+
 async function configureManaged(stack) {
   const { chromium } = require(process.env.CIC_PLAYWRIGHT_MODULE || '../apps/web/node_modules/playwright');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CIC_CHROMIUM_EXECUTABLE });
@@ -51,12 +63,20 @@ async function configureManaged(stack) {
       await label(page, '接口基础地址').fill(stack.model.url);
       await label(page, '接口密钥').fill(fixtureKey);
       await label(page, '当前调用模型').fill(model);
+      const timeout = label(page, '超时秒数');
+      await timeout.fill('');
+      assert.equal(await timeout.inputValue(), '');
+      await timeout.fill('0');
+      await timeout.pressSequentially('1800');
+      assert.equal(await timeout.inputValue(), '1800');
+      if (model === 'internal_a') await timeout.fill('5');
       await label(page, '网络连接方式').selectOption('direct');
       await label(page, '模型数据边界').selectOption(boundary);
       for (const flag of ['启用模型', '允许前台用户选择', '参与自动热切换']) await label(page, flag).check();
       const provider = await response(page, '/api/admin/providers', 'POST',
         () => button(page, model === 'internal_a' ? '保存并设为默认' : '保存配置').click());
       assert.equal(provider.model_name, model);
+      assert.equal(provider.timeout_seconds, model === 'internal_a' ? 5 : 1800);
       await page.getByText(model === 'internal_a' ? '已保存并设为默认调用模型' : '配置已保存', exact).waitFor();
       providers[model] = provider.id;
     }
@@ -72,6 +92,7 @@ async function configureManaged(stack) {
       () => label(page, '开启管理员托管知识库模式').click());
     assert.equal(policy.admin_managed_knowledge, true);
     await button(page, '返回工作台').click();
+    const employee = await loginEmployee(page);
     const nav = page.getByRole('navigation', { name: '主要导航', ...exact });
     await nav.waitFor();
     await nav.getByRole('button', { name: '设置', ...exact }).waitFor({ state: 'hidden' });
@@ -91,7 +112,9 @@ async function configureManaged(stack) {
       ['GET', '/api/providers'], ['POST', '/api/providers'],
       ['GET', '/api/settings/security'], ['POST', '/api/knowledge-sources'],
     ]) {
-      const denied = await page.request.fetch(stack.url + path, { method, ...(method === 'POST' ? { data: {} } : {}) });
+      const denied = await page.request.fetch(stack.url + path, {
+        method, headers: { 'X-Employee-Token': employee.token }, ...(method === 'POST' ? { data: {} } : {}),
+      });
       assert.equal(denied.status(), 403, `${method} ${path} must reject ordinary users`);
     }
     const available = await (await page.request.get(stack.url + '/api/providers/available')).json();
@@ -118,14 +141,16 @@ test('managed Chromium flow covers video asset, failover, and manual contextual 
         magicPath, videoJob, video, insightJob, insight, item }) {
         const videoCalls = () => stack.model.calls.filter(call => call.stage === 'video');
         const failover = videoCalls();
-        assert.deepEqual(failover.map(call => call.model), ['internal_a', 'internal_b']);
+        assert.deepEqual(failover.slice(0, 2).map(call => call.model), ['internal_a', 'internal_b']);
+        assert(failover.some(call => call.continuation), 'Truncated script must continue');
+        assert(failover.some(call => call.max_tokens > 3000), 'An exhausted model must retry with a larger budget');
         assert.equal(failover[0].status, 502);
         assert(failover[0].data.wiki_evidence.some(item => item.text.includes(wikiQuote)));
         assert.deepEqual(failover[0].data, failover[1].data, 'Failover must reuse the same input and Wiki evidence');
         const switched = await api(magicPath(videoJob.job_id));
         assert.equal(switched.provider.id, providers.internal_b);
         assert(switched.events.some(event => event.metrics?.stage === 'provider_failover'));
-        assert.equal(video.node.body, videoScript);
+        assert(video.node.body.startsWith(videoScript));
         assert(video.original.text.includes(wikiQuote));
         const assetBody = page.locator('.asset-markdown');
         assert.match(await assetBody.innerText(), /04:00–05:00 行动引导/);
@@ -135,6 +160,7 @@ test('managed Chromium flow covers video asset, failover, and manual contextual 
         await button(page, '内容白板').click();
         const insightTask = await magicTask(insightJob);
         await insightTask.getByRole('button', { name: '定位结果', ...exact }).click();
+        const startIndex = videoCalls().length;
         const started = await startMagic(insight, manualDirection, { video: true, providerId: providers.internal_b });
         const path = magicPath(started.job_id);
         const task = await magicTask(started);
@@ -146,7 +172,10 @@ test('managed Chromium flow covers video asset, failover, and manual contextual 
         const paused = await (await uiResponse(path + '/pause',
           () => task.getByRole('button', { name: '暂停', ...exact }).click())).json();
         assert.equal(paused.status, 'paused');
-        assert.equal(paused.stage_completed, 'context_ready');
+        assert.equal(paused.stage_completed, 'sections_in_progress');
+        const projectPath = '/api/projects/' + started.project_id;
+        const currentProject = await api(projectPath);
+        await api(projectPath, { method: 'PATCH', data: { name: currentProject.name } });
         await task.locator('.resume-model select').selectOption(providers.internal_a);
         const resumed = await (await uiResponse(path + '/resume',
           () => task.getByRole('button', { name: '换用该模型并继承上下文继续', ...exact }).click())).json();
@@ -156,11 +185,42 @@ test('managed Chromium flow covers video asset, failover, and manual contextual 
         assert.equal(resumed.provider.id, providers.internal_a);
         const result = await magicResult(resumed, '白板暂停后续跑', item);
         const finished = await inspectMagicNode(resumed, result, insight, 'output');
-        assert.equal(finished.node.body, videoScript);
+        assert(finished.node.body.startsWith(videoScript));
         assert(finished.original.text.includes(wikiQuote));
-        const calls = videoCalls().slice(2);
-        assert.deepEqual(calls.map(call => call.model), ['internal_b', 'internal_a']);
-        assert.deepEqual(calls[0].data, calls[1].data, 'Resume must inherit the same input and Wiki evidence');
+        const calls = videoCalls().slice(startIndex);
+        const stalled = calls.findIndex(call => call.stalled);
+        assert(stalled > 0);
+        assert.equal(calls[stalled + 1].model, 'internal_a');
+        assert.deepEqual(calls[stalled].data, calls[stalled + 1].data, 'Resume must inherit the failed section input');
+
+        await insightTask.getByRole("button", { name: "定位结果", ...exact }).click();
+        const slow = await startMagic(insight, '300 秒脚本，测试继续等待', { video: true, providerId: providers.internal_a });
+        const slowTask = await magicTask(slow);
+        const waitButton = slowTask.getByRole('button', { name: '继续等待（+300 秒）', ...exact });
+        await waitButton.waitFor({ timeout: 15_000 });
+        assert.equal((await api(magicPath(slow.job_id))).awaiting_wait, true);
+        const extended = await (await uiResponse(magicPath(slow.job_id) + '/continue-wait', () => waitButton.click())).json();
+        assert.equal(extended.awaiting_wait, false);
+        stack.model.releaseResponse();
+        await magicResult(slow, '软超时保留原请求', item);
+        assert.equal(videoCalls().filter(call => call.held).length, 1);
+
+        const firstProjects = await api('/api/projects');
+        const firstSources = await api('/api/knowledge-sources');
+        const ownProject = firstProjects.find(project => project.id === videoJob.project_id);
+        assert(ownProject && firstSources.length);
+        await button(page, '切换工号').click();
+        const second = await loginEmployee(page, '10000002');
+        const secondHeaders = { 'X-Employee-Token': second.token };
+        assert.deepEqual(await (await page.request.get(stack.url + '/api/projects', { headers: secondHeaders })).json(), []);
+        assert.equal((await page.request.get(stack.url + '/api/projects/' + ownProject.id, { headers: secondHeaders })).status(), 404);
+        const shared = await (await page.request.get(stack.url + '/api/knowledge-sources', { headers: secondHeaders })).json();
+        assert.deepEqual(shared.map(source => source.id), firstSources.map(source => source.id));
+        await button(page, '切换工号').click();
+        await loginEmployee(page);
+        await page.getByRole('heading', { name: ownProject.name, ...exact }).waitFor();
+        const assets = await api('/api/projects/' + ownProject.id + '/assets');
+        assert(assets.some(asset => asset.body.startsWith(videoScript)));
         item.details = { ...item.details, attempts: resumed.attempt, inherited_stage: resumed.stage_completed,
           resumed_provider: resumed.provider.model_name, failover_provider: switched.provider.model_name };
         // Stop the board's polling and summary requests before cleanup deletes the project.
@@ -178,8 +238,9 @@ test('managed Chromium flow covers video asset, failover, and manual contextual 
     assert.equal(available.find(model => model.is_default)?.id, providers.internal_a);
     assert.equal(stack.model.calls.filter(call => call.model === 'external_c').length, 0);
     assert.deepEqual(stack.model.errors, []);
-    assert.deepEqual(await (await fetch(stack.url + '/api/knowledge-sources')).json(), []);
-    assert.deepEqual(await (await fetch(stack.url + '/api/projects')).json(), []);
+    const headers = await employeeHeaders(stack.url);
+    assert.deepEqual(await (await fetch(stack.url + '/api/knowledge-sources', { headers })).json(), []);
+    assert.deepEqual(await (await fetch(stack.url + '/api/projects', { headers })).json(), []);
     t.diagnostic(`${report.steps.length} browser steps, ${stack.model.calls.length} local model calls, 0 external-model calls`);
   } catch (error) {
     t.diagnostic(stack.api.output().slice(-10_000));
@@ -204,8 +265,9 @@ test('open Chromium flow uses legacy settings and cleans up its temporary defaul
   assert.equal(exit, 0, JSON.stringify({ failed: report.steps.filter(step => step.status === 'failed'),
     issues: report.issues, modelErrors: stack.model.errors }));
   assert.deepEqual(await (await fetch(stack.url + '/api/providers/available')).json(), []);
-  assert.deepEqual(await (await fetch(stack.url + '/api/knowledge-sources')).json(), []);
-  assert.deepEqual(await (await fetch(stack.url + '/api/projects')).json(), []);
+  const headers = await employeeHeaders(stack.url);
+  assert.deepEqual(await (await fetch(stack.url + '/api/knowledge-sources', { headers })).json(), []);
+  assert.deepEqual(await (await fetch(stack.url + '/api/projects', { headers })).json(), []);
   assert.deepEqual(stack.model.errors, []);
   t.diagnostic(`${report.steps.length} browser steps, ${stack.model.calls.length} local model calls`);
 });

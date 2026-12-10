@@ -10,7 +10,7 @@ from app.repositories.workspace import WorkspaceRepository
 from app.schemas.workspace import WEB_SEARCH_NODE_TYPES
 from app.services.content_formats import get_content_format
 from app.services.brief_constraints import enforce_brief
-from app.services.ai.gateway import AIProviderGateway
+from app.services.ai.gateway import AIProviderGateway, completion_scope
 from app.services.ai.cancellation import check_cancelled, checkpoint_context, context_snapshot
 from app.services.ai.context_budget import active_context_window, json_tokens
 from app.services.knowledge.wiki_reasoning import WikiReasoningService, WikiNoEvidenceError
@@ -60,8 +60,10 @@ class ContentWorkflowService:
             bound = project.get("source_ids") or []
             source_id = project.get("default_source_id") or next(iter(bound), None)
             if not source_id:
-                source_id = next((item["id"] for item in manifest.list_sources() if item["enabled"]), None)
+                source_id = next((item["id"] for item in manifest.list_sources() if item["enabled"] and item.get("owner_id") in {None, project.get("owner_id")}), None)
         source = manifest.get_source(source_id) if source_id else None
+        if source and source.get("owner_id") not in {None, project.get("owner_id")}:
+            raise ValueError("知识源不存在")
         if not source or not source["enabled"]:
             raise ValueError("所选知识库不存在或已停用，请重新选择")
         return source["id"]
@@ -405,7 +407,7 @@ class ContentWorkflowService:
             try:
                 generation = {
                     "title": output_title,
-                    "project": project,
+                    "project": {key: project[key] for key in ("id", "name", "idea") if key in project},
                     "project_brief": project_brief,
                     "writing_instruction": instruction.strip(),
                     "negative_prompt": negative_prompt.strip(),
@@ -416,6 +418,8 @@ class ContentWorkflowService:
                 wiki_evidence = self._generation_evidence(
                     generation, nodes, upstream, originals, lambda detail: emit(35, "提炼 Wiki 原文", detail),
                 )
+                project_brief = generation["project_brief"]
+                output_title = generation["title"]
                 emit(45, "调用大模型", "正在根据创作要求生成完整草稿")
                 system = self._output_system_prompt(format_name, duration_seconds) + (
                     "正向 Prompt 是要完成的要求，负向 Prompt 是必须避免的表达和做法；"
@@ -425,10 +429,13 @@ class ContentWorkflowService:
                 if snapshot.get("completed_draft"):
                     body, trace = snapshot["completed_draft"], snapshot.get("draft_trace", {})
                 else:
-                    body, trace = self.ai.complete(
-                        system,
-                        json.dumps({**generation, "wiki_evidence": wiki_evidence}, ensure_ascii=False),
-                    )
+                    if duration_seconds >= 240 or format_name == "longform_article":
+                        body, trace = self._generate_sections(system, generation, wiki_evidence, emit)
+                    else:
+                        body, trace = self.ai.complete(
+                            system,
+                            json.dumps({**generation, "wiki_evidence": wiki_evidence}, ensure_ascii=False),
+                        )
                     checkpoint_context(completed_draft=body, draft_trace=trace, stage_completed="draft_ready")
                 body, brief_check = enforce_brief(self.ai, body, project_brief, instruction,
                     {**generation, "wiki_evidence": wiki_evidence},
@@ -561,7 +568,7 @@ class ContentWorkflowService:
         format_name = str(metadata.get("format") or "wechat")
         asset_id = metadata.get("asset_id")
         asset = (
-            self.repository.update_asset(str(asset_id), node["title"], node["body"], evidence)
+            self.repository.update_asset(project_id, str(asset_id), node["title"], node["body"], evidence)
             if asset_id
             else None
         )
@@ -772,9 +779,10 @@ class ContentWorkflowService:
                       project_id: str | None = None,
                       upstream: list[dict[str, Any]] | tuple = (), upstream_depth: int = 6) -> list[dict[str, Any]]:
         manifest = self.retrieval.manifest
-        enabled_ids = [item["id"] for item in manifest.list_sources() if item["enabled"]]
         project_id = project_id or (nodes[0]["project_id"] if nodes else "")
         project = self.repository.get_project(project_id) or {}
+        enabled_ids = [item["id"] for item in manifest.list_sources()
+                       if item["enabled"] and item.get("owner_id") in {None, project.get("owner_id")}]
         default_source_id = project.get("default_source_id")
         bound_ids = project.get("source_ids") or ([default_source_id] if default_source_id else [])
         source_ids = [source_id for source_id in bound_ids if source_id in enabled_ids]
@@ -783,7 +791,7 @@ class ContentWorkflowService:
         inherited = self._lineage_references(nodes, upstream_depth)
         reader = WikiOriginalReader(manifest, self.chunks)
         if not enabled_ids:
-            return reader.read(inherited)
+            return reader.read(inherited, allowed_source_ids=set())
         if not bound_ids:
             preferred = next((node.get("metadata", {}).get("research_source_id") for node in [*nodes, *upstream]
                               if node.get("metadata", {}).get("research_source_id")), None)
@@ -810,7 +818,7 @@ class ContentWorkflowService:
         additional = [{"chunk_id": hit.chunk_id, "source_id": source_id, "path": hit.source_path,
                        "title": hit.title, "references": list(hit.original_references)} for hit, source_id in ranked[:30]]
         # De-duplicate files, retaining all source anchors and source-node identities.
-        originals = reader.read([*inherited, *additional], allowed_source_ids=set(source_ids) if bound_ids else None)
+        originals = reader.read([*inherited, *additional], allowed_source_ids=set(source_ids if bound_ids else enabled_ids))
         if not originals:
             raise no_evidence or WikiNoEvidenceError("Wiki 中没有找到可用材料，请刷新知识源或调整问题")
         return originals
@@ -849,6 +857,12 @@ class ContentWorkflowService:
         return result
 
     def _generation_evidence(self, generation, nodes, upstream, originals, progress=None, *, target=False):
+        snapshot = context_snapshot()
+        if "generation_input" in snapshot and "wiki_evidence" in snapshot:
+            generation.clear()
+            generation.update(snapshot["generation_input"])
+            return snapshot["wiki_evidence"]
+
         def set_nodes(selected, inherited):
             if target:
                 generation["target_node"] = selected[0]
@@ -859,11 +873,11 @@ class ContentWorkflowService:
         set_nodes(self._compact_nodes(nodes), self._compact_nodes(upstream))
         if json_tokens(generation) > active_context_window(self.ai) * .35:
             set_nodes(self._planning_nodes(nodes), self._planning_nodes([], upstream))
-        snapshot = context_snapshot()
-        if "wiki_evidence" in snapshot:
-            return snapshot["wiki_evidence"]
-        evidence = prepare_wiki_evidence(self.ai, originals, generation, progress)
-        checkpoint_context(wiki_evidence=evidence, wiki_map_batches={}, stage_completed="context_ready")
+        evidence = snapshot.get("wiki_evidence")
+        if evidence is None:
+            evidence = prepare_wiki_evidence(self.ai, originals, generation, progress)
+        checkpoint_context(generation_input=dict(generation), wiki_evidence=evidence, wiki_map_batches={},
+                           stage_completed="context_ready")
         return evidence
 
     @staticmethod
@@ -958,6 +972,61 @@ class ContentWorkflowService:
             for index, node in enumerate(nodes[:6])
         )
         return f"# {title}\n\n## 导语\n\n当信息越来越多，真正稀缺的是能够被证据支撑的判断。本文从内部知识出发，梳理关键变化与行动含义。\n\n{sections}\n\n## 结语\n\n事实决定观点能站多稳，洞察决定内容能走多远。\n\n## 证据\n\n{citation_lines}"
+
+    def _generate_sections(self, system, generation, wiki_evidence, emit):
+        snapshot = context_snapshot()
+        outline = snapshot.get("outline")
+        duration = generation["duration_seconds"]
+        count = max(3, min(24, (duration + 119) // 120))
+        evidence = [{**item, "id": index} for index, item in enumerate(wiki_evidence, start=1)]
+        if outline is None:
+            emit(46, "规划内容大纲", f"正在规划 {count} 个章节")
+            summaries = [{key: item[key] for key in ("id", "title", "path") if key in item}
+                         | {"summary": item["text"][:400]} for item in evidence]
+            with completion_scope("content_outline"):
+                result, _ = self.ai.complete_json(
+                    system + f' 只规划大纲，返回恰好 {count} 个章节的 JSON 对象：'
+                    '{"sections":[{"title":"章标题","goal":"写作要点","evidence_ids":[1]}]}。'
+                    "证据编号只能来自输入；没有相关证据时使用空数组。",
+                    json.dumps({**generation, "wiki_evidence": summaries}, ensure_ascii=False),
+                )
+            outline = result.get("sections") if isinstance(result, dict) else None
+            if (not isinstance(outline, list) or len(outline) != count
+                    or any(not isinstance(section, dict) or not isinstance(section.get("title"), str)
+                           or not section["title"].strip() or not isinstance(section.get("goal"), str)
+                           or not isinstance(section.get("evidence_ids"), list)
+                           or any(type(i) is not int or not 1 <= i <= len(evidence) for i in section["evidence_ids"])
+                           for section in outline)):
+                raise ValueError("模型未返回完整的大纲，请继续或更换模型后重试")
+            checkpoint_context(outline=outline, stage_completed="outline_ready")
+        completed = list(snapshot.get("completed_sections", []))
+        trace = snapshot.get("section_trace", {})
+        for index in range(len(completed), len(outline)):
+            check_cancelled()
+            section = outline[index]
+            emit(47 + 16 * index // len(outline), "生成内容章节", f"第 {index + 1}/{len(outline)} 段：{section['title']}")
+            evidence_ids = set(section["evidence_ids"])
+            part, trace = self.ai.complete(
+                system + "只写当前章节，输出 Markdown 正文。紧接上一段结尾，避免重复。"
+                "事实引用保留输入中的证据编号，例如 [1]。无需输出证据总表。",
+                json.dumps({**generation, "section": section, "section_index": index + 1,
+                            "section_count": len(outline),
+                            "time_range_seconds": [duration * index // len(outline), duration * (index + 1) // len(outline)],
+                            "previous_ending": completed[-1][-1100:] if completed else "",
+                            "wiki_evidence": [item for item in evidence if item["id"] in evidence_ids]}, ensure_ascii=False),
+            )
+            completed.append(part.strip())
+            checkpoint_context(completed_sections=list(completed), section_trace=trace, stage_completed="sections_in_progress")
+        body = "\n\n".join(completed)
+        cited = {i for section in outline for i in section["evidence_ids"]}
+        if cited:
+            rows = "\n".join(f"| [{item['id']}] | {str(item.get('path') or item.get('title')).replace('|', ' / ')} |"
+                             for item in evidence if item["id"] in cited)
+            english = str(generation.get("project_brief", "")).isascii() and str(generation["title"]).isascii()
+            label = "Evidence references" if english else "证据对照表"
+            source = "Wiki source" if english else "Wiki 来源"
+            body += f"\n\n## {label}\n\n| ID | {source} |\n| --- | --- |\n{rows}"
+        return body, trace
 
     @staticmethod
     def _output_system_prompt(format_name: str, duration: int) -> str:

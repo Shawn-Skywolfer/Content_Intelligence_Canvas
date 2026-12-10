@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -36,7 +37,7 @@ def studio(tmp_path, monkeypatch):
             "extra": {"display_name": f"模型 {model}", "priority": 1 if model == "external" else 10},
         })
     container.workspace.set_setting("active_provider_id", "main")
-    yield TestClient(app), container
+    yield sign_in(TestClient(app)), container
     get_container.cache_clear()
 
 
@@ -98,7 +99,7 @@ def test_compose_two_wikis_validates_citations_and_resumes_draft_checks(studio, 
     draft = result["result"]
     assert draft["content"] == "70 W[1]。室内[2]。伪造。"
     assert [(ref["index"], ref["source_id"], ref["lines"]) for ref in draft["citations"]] == [(1, "a", [3, 3]), (2, "b", [3, 3])]
-    project = container.workspace.create_project("创作", "输出")
+    project = container.workspace.create_project("创作", "输出", owner_id="10000001")
     response = client.post(f"/api/studio/compose/{result['job_id']}/save-to-project", json={"project_id": project["id"]})
     assert response.json()["body"] == draft["content"]
 
@@ -241,7 +242,7 @@ def test_auto_failover_reuses_real_map_reduce_results(studio, monkeypatch):
 
 def test_quick_research_manual_switch_retains_retrieval_payload(studio, monkeypatch):
     client, container = studio
-    project = container.workspace.create_project("供电研究", "研究供电", default_source_id="a", source_ids=["a"])
+    project = container.workspace.create_project("供电研究", "研究供电", default_source_id="a", source_ids=["a"], owner_id="10000001")
     calls = []
 
     def model(_system, raw, provider):

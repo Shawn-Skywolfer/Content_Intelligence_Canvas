@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -40,7 +41,7 @@ def models(tmp_path, monkeypatch):
             "extra": {"priority": priority, "failover_enabled": model != "opt-out"},
         })
     container.workspace.set_setting("active_provider_id", "main")
-    yield TestClient(app), container
+    yield sign_in(TestClient(app)), container
     get_container.cache_clear()
 
 
@@ -80,7 +81,7 @@ def test_magic_retry_inherits_reduced_wiki_and_draft(models, monkeypatch, auto):
     client, container = models
     workspace = container.workspace
     workspace.set_setting("auto_failover", auto)
-    project = workspace.create_project("共创", "生成", "必须带适用范围")
+    project = workspace.create_project("共创", "生成", "必须带适用范围", owner_id="10000001")
     node = workspace.create_node(project["id"], {"title": "资料", "body": "仅限室内"})
     original = {"source_id": "wiki", "path": "rule.md", "title": "规则", "text": "仅限室内", "chunk_id": "part"}
     originals = Mock(return_value=[original])

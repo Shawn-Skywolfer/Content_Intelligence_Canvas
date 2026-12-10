@@ -138,7 +138,7 @@ class MagicRequest(BaseModel):
     negative_prompt: str = Field(default="", max_length=2000)
     web_search: bool = False
     format: str = "wechat"
-    duration_seconds: int = Field(default=90, ge=15, le=600)
+    duration_seconds: int = Field(default=90, ge=15)
     upstream_depth: int = Field(default=6, ge=0, le=12)
 
 
@@ -202,7 +202,7 @@ class ContentGenerateRequest(BaseModel):
     node_ids: list[str] = Field(min_length=1, max_length=30)
     format: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
     title: str = ""
-    duration_seconds: int = Field(default=90, ge=15, le=600)
+    duration_seconds: int = Field(default=90, ge=15)
     use_llm: bool = True
     instruction: str = Field(default="", max_length=2000)
     negative_prompt: str = Field(default="", max_length=2000)
@@ -251,7 +251,7 @@ class ProviderConfigRequest(BaseModel):
     temperature: float = Field(default=0.3, ge=0, le=2)
     max_tokens: int = Field(default=3000, ge=1, le=393216)
     context_window: int | None = Field(default=None, ge=8192, le=2097152)
-    timeout_seconds: int = Field(default=60, ge=5, le=600)
+    timeout_seconds: int = Field(default=60, ge=5)
     extra: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("base_url")
@@ -286,7 +286,7 @@ class ProviderModelDiscoveryRequest(BaseModel):
     provider_id: str | None = None
     base_url: str = Field(min_length=5, max_length=500)
     api_key: str | None = Field(default=None, max_length=1000)
-    timeout_seconds: int = Field(default=60, ge=5, le=600)
+    timeout_seconds: int = Field(default=60, ge=5)
     network_mode: Literal["inherit", "auto", "direct", "system_proxy", "custom_proxy"] = "inherit"
     proxy_url: str | None = Field(default=None, max_length=500)
     proxy_username: str | None = Field(default=None, max_length=300)

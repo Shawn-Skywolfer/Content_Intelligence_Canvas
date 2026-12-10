@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type AvailableModel, type ModelHealth } from "./api";
+import { api, type AvailableModel, type ModelHealth, type WaitState } from "./api";
 import { t } from "./i18n";
 
 const symbols = { healthy: "●", degraded: "◐", cooldown: "○" };
@@ -52,4 +52,21 @@ export function ModelWait({ seconds, canPause = false }: { seconds?: number; can
   if (!seconds || seconds < 45) return null;
   return <p className="model-wait" role="status">{t("模型正在深度思考或处理长资料，已等待 {0} 秒。", seconds)}
     {canPause && t("如持续等待，可暂停并换用其他模型继续。")}</p>;
+}
+
+export function ContinueWaitActions({ job, onContinue }: {
+  job: WaitState & { provider?: { name?: string; model_name?: string } };
+  onContinue: (seconds: number) => Promise<void>;
+}) {
+  const [pending, setPending] = useState(false);
+  async function extend(seconds: number) {
+    setPending(true);
+    try { await onContinue(seconds); }
+    finally { setPending(false); }
+  }
+  return <div className="wait-actions">
+    <p role="status">{t("等待 {0} 响应已达 {1} 秒，连接仍在接收结果。", job.provider?.name ?? job.provider?.model_name ?? t("模型"), job.wait_seconds ?? 0)}</p>
+    <button className="secondary" disabled={pending} onClick={() => void extend(300)}>{t("继续等待（+300 秒）")}</button>
+    <button className="secondary" disabled={pending} onClick={() => void extend(0)}>{t("不限超时继续等")}</button>
+  </div>;
 }

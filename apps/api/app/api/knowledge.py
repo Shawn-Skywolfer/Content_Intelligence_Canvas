@@ -37,7 +37,9 @@ from app.services.ai.provider_health import MODEL_WAIT_STAGES, friendly_model_er
 from app.services.knowledge.source_path import clean_local_path, repair_source_path
 from app.services.analytics_auth import require_analytics_admin
 
-router = APIRouter(prefix="/api", tags=["knowledge"])
+from app.services.employee_auth import current_employee, employee_scope, require_visible_sources, visible_source
+
+router = APIRouter(prefix="/api", tags=["knowledge"], dependencies=[Depends(employee_scope)])
 admin_only = [Depends(require_analytics_admin)]
 _search_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _search_tokens: dict[str, CancellationToken] = {}
@@ -58,12 +60,9 @@ def knowledge_policy() -> dict[str, bool]:
     }
 
 
-def require_knowledge_write(request: Request) -> None:
+def require_knowledge_write() -> None:
     if knowledge_policy()["admin_managed_knowledge"]:
-        try:
-            require_analytics_admin(request)
-        except HTTPException as exc:
-            raise HTTPException(403, "当前已开启管理员托管知识库模式，请前往 #/admin 知识库管理操作") from exc
+        raise HTTPException(403, "当前已开启管理员托管知识库模式，请前往 #/admin 知识库管理操作")
 
 
 knowledge_write = [Depends(require_knowledge_write)]
@@ -91,11 +90,18 @@ def _admin_source(source: dict) -> AdminKnowledgeSource:
 @router.get("/knowledge-sources", response_model=list[KnowledgeSourceResponse])
 def list_sources() -> list[KnowledgeSourceResponse]:
     manifest = get_container().manifest
-    return [KnowledgeSourceResponse(**repair_source_path(manifest, item)) for item in manifest.list_sources()]
+    return [KnowledgeSourceResponse(**(repair_source_path(manifest, item) if item["owner_id"] else item), read_only=item["owner_id"] is None)
+            for item in manifest.list_sources() if visible_source(item, current_employee())]
 
 
 @router.post("/knowledge-sources", response_model=KnowledgeSourceResponse, dependencies=knowledge_write)
 def create_source(request: CreateKnowledgeSourceRequest) -> KnowledgeSourceResponse:
+    if knowledge_policy()["server_mode"]:
+        raise HTTPException(422, "服务器模式请上传 Wiki ZIP")
+    return save_personal_source(request, current_employee())
+
+
+def save_personal_source(request: CreateKnowledgeSourceRequest, owner_id: str, *, uploaded: bool = False) -> KnowledgeSourceResponse:
     cleaned = clean_local_path(request.root_path)
     path = Path(cleaned).expanduser()
     if not cleaned or not path.is_absolute():
@@ -103,9 +109,19 @@ def create_source(request: CreateKnowledgeSourceRequest) -> KnowledgeSourceRespo
     path = path.resolve()
     if not path.is_dir():
         raise HTTPException(422, f"知识库目录不存在或无法访问：{path}。请检查路径，或点击“浏览文件夹”选择目录")
-    source_id = source_id_for_path(path)
-    manifest = get_container().manifest
-    manifest.upsert_source(source_id, request.name, str(path))
+    container = get_container()
+    manifest = container.manifest
+    if not uploaded:
+        upload_root = container.settings.uploaded_wikis_dir.resolve()
+        if path.is_relative_to(upload_root) or upload_root.is_relative_to(path):
+            raise HTTPException(403, "此目录不可用作个人知识源")
+        for existing in manifest.list_sources():
+            if not visible_source(existing, owner_id):
+                other = Path(existing["root_path"]).resolve()
+                if path.is_relative_to(other) or other.is_relative_to(path):
+                    raise HTTPException(403, "此目录不可用作个人知识源")
+    source_id = source_id_for_path(path) + "_" + owner_id
+    manifest.upsert_source(source_id, request.name, str(path), owner_id=owner_id)
     return KnowledgeSourceResponse(**manifest.get_source(source_id))
 
 
@@ -166,16 +182,19 @@ def _extract_archive(chunks: bytearray, uploads: Path) -> tuple[Path, Path]:
 async def upload_wiki_zip(request: Request, name: str = "上传的知识库") -> KnowledgeSourceResponse:
     target, root = await _extract_wiki_zip(request)
     try:
-        return create_source(CreateKnowledgeSourceRequest(name=name.strip()[:100] or "上传的知识库", root_path=str(root)))
+        return save_personal_source(CreateKnowledgeSourceRequest(name=name.strip()[:100] or "上传的知识库", root_path=str(root)), current_employee(), uploaded=True)
     except Exception:
         shutil.rmtree(target, ignore_errors=True)
         raise
 
 
-def _require_source(source_id: str) -> dict:
+def _require_source(source_id: str, *, write: bool = False) -> dict:
     source = get_container().manifest.get_source(source_id)
-    if not source:
+    employee_id = current_employee()
+    if not source or (employee_id is not None and not visible_source(source, employee_id)):
         raise HTTPException(404, "知识源不存在")
+    if write and source["owner_id"] != employee_id:
+        raise HTTPException(403, "共享知识源只能由管理员修改")
     return source
 
 
@@ -204,7 +223,7 @@ def _delete_source(source_id: str, *, clean_upload: bool) -> Response:
     container = get_container()
     try:
         with container.refresh_jobs.idle_source(source_id):
-            source = _require_source(source_id)
+            source = _require_source(source_id, write=True)
             container.indexer.clear_source_index(source_id)
             container.manifest.delete_source(source_id)
             container.refresh_jobs.forget_source(source_id)
@@ -217,7 +236,7 @@ def _delete_source(source_id: str, *, clean_upload: bool) -> Response:
 
 @router.get("/admin/knowledge-sources", response_model=list[AdminKnowledgeSource], dependencies=admin_only)
 def list_admin_sources() -> list[AdminKnowledgeSource]:
-    return [_admin_source(source) for source in get_container().manifest.list_sources()]
+    return [_admin_source(source) for source in get_container().manifest.list_sources() if source["owner_id"] is None]
 
 
 @router.put("/admin/knowledge-settings", dependencies=admin_only)
@@ -232,7 +251,7 @@ async def upload_admin_wiki_zip(
     replace_source_id: str | None = None, auto_parse: bool = True,
 ) -> AdminKnowledgeSource:
     if replace_source_id:
-        _require_source(replace_source_id)
+        _require_source(replace_source_id, write=True)
     target, root = await _extract_wiki_zip(request)
     return await asyncio.to_thread(_save_admin_upload, target, root, name, replace_source_id, auto_parse)
 
@@ -246,7 +265,7 @@ def _save_admin_upload(
     try:
         with container.refresh_jobs.idle_source(source_id):
             if replace_source_id:
-                previous = _require_source(source_id)
+                previous = _require_source(source_id, write=True)
                 container.indexer.clear_source_index(source_id)
                 container.manifest.replace_source_location(
                     source_id, (name or "").strip() or previous["name"], str(root),
@@ -269,19 +288,21 @@ def _save_admin_upload(
 
 @router.post("/admin/knowledge-sources/{source_id}/parse", dependencies=admin_only)
 def parse_admin_source(source_id: str) -> dict:
-    _require_source(source_id)
+    _require_source(source_id, write=True)
     return start_refresh(source_id)
 
 
 @router.get("/admin/knowledge-sources/jobs/{job_id}", dependencies=admin_only)
 def get_admin_refresh_job(job_id: str) -> dict:
-    return get_refresh_job(job_id)
+    job = get_refresh_job(job_id)
+    _require_source(job["source_id"], write=True)
+    return job
 
 
 @router.patch("/admin/knowledge-sources/{source_id}", response_model=AdminKnowledgeSource, dependencies=admin_only)
 def patch_admin_source(source_id: str, request: KnowledgeSourcePatch) -> AdminKnowledgeSource:
     manifest = get_container().manifest
-    _require_source(source_id)
+    _require_source(source_id, write=True)
     if request.name is not None:
         if not request.name.strip():
             raise HTTPException(422, "知识库名称不能为空")
@@ -340,7 +361,7 @@ def _pick_windows_folder() -> dict[str, str]:
 @router.post("/knowledge-sources/{source_id}/refresh", dependencies=knowledge_write)
 async def refresh_source(source_id: str) -> dict:
     container = get_container()
-    _require_source(source_id)
+    _require_source(source_id, write=True)
     try:
         job = await asyncio.to_thread(container.refresh_jobs.run, source_id)
     except ValueError as exc:
@@ -352,6 +373,7 @@ async def refresh_source(source_id: str) -> dict:
 
 @router.post("/knowledge-sources/{source_id}/refresh/start", dependencies=knowledge_write)
 def start_refresh(source_id: str) -> dict:
+    _require_source(source_id, write=True)
     try:
         return get_container().refresh_jobs.start(source_id)
     except ValueError as exc:
@@ -360,8 +382,7 @@ def start_refresh(source_id: str) -> dict:
 
 @router.get("/knowledge-sources/{source_id}/refresh/latest")
 def latest_refresh(source_id: str) -> dict | None:
-    if not get_container().manifest.get_source(source_id):
-        raise HTTPException(404, "知识源不存在")
+    _require_source(source_id)
     return get_container().refresh_jobs.latest_for_source(source_id)
 
 
@@ -370,6 +391,7 @@ def get_refresh_job(job_id: str) -> dict:
     job = get_container().refresh_jobs.get(job_id)
     if not job:
         raise HTTPException(404, "刷新任务不存在或应用已重启")
+    _require_source(job["source_id"])
     return job
 
 
@@ -390,8 +412,8 @@ def search(request: SearchRequest) -> SearchResponse:
 
 
 def _require_enabled_search_source(source_id: str) -> None:
-    source = get_container().manifest.get_source(source_id)
-    if not source or not source["enabled"]:
+    source = _require_source(source_id)
+    if not source["enabled"]:
         raise HTTPException(404, "Knowledge source not found")
 
 
@@ -509,6 +531,7 @@ def start_search(request: SearchRequest, provider_id: str | None = None) -> dict
     job_id = f"search_{uuid.uuid4().hex}"
     started = {
         "job_id": job_id, "source_id": request.source_id, "query": request.query, "status": "running",
+        "owner_id": current_employee(),
         "progress": 5, "phase": "检索 Wiki", "detail": "模型正在规划检索并读取 Wiki 证据",
     }
     with _search_lock:
@@ -533,7 +556,7 @@ def start_search(request: SearchRequest, provider_id: str | None = None) -> dict
 @router.get("/knowledge/search/jobs/{job_id}", response_model=SearchJobResponse)
 def get_search_job(job_id: str) -> dict:
     with _search_lock:
-        if job_id not in _search_jobs:
+        if job_id not in _search_jobs or _search_jobs[job_id]["owner_id"] != current_employee():
             raise HTTPException(404, "检索任务不存在或应用已重启")
         return dict(_search_jobs[job_id])
 
@@ -541,7 +564,7 @@ def get_search_job(job_id: str) -> dict:
 @router.post("/knowledge/search/jobs/{job_id}/cancel", response_model=SearchJobResponse)
 def cancel_search_job(job_id: str) -> dict:
     with _search_lock:
-        if job_id not in _search_jobs:
+        if job_id not in _search_jobs or _search_jobs[job_id]["owner_id"] != current_employee():
             raise HTTPException(404, "检索任务不存在或应用已重启")
         job = _search_jobs[job_id]
         if job["status"] == "running":
@@ -559,8 +582,15 @@ class WikiOriginalRequest(BaseModel):
 @router.post("/knowledge/original")
 def wiki_original(request: WikiOriginalRequest) -> dict:
     container = get_container()
+    allowed = {source["id"] for source in container.manifest.list_sources()
+               if visible_source(source, current_employee())}
     try:
-        return WikiOriginalReader(container.manifest, container.chunk_store).read([request.model_dump()])[0]
+        rows = WikiOriginalReader(container.manifest, container.chunk_store).read(
+            [request.model_dump()], allowed_source_ids=allowed,
+        )
+        if not rows:
+            raise HTTPException(404, "知识源不存在")
+        return rows[0]
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -571,6 +601,7 @@ def chunk_detail(chunk_id: str) -> ChunkDetailResponse:
     row = store.get_chunk(chunk_id)
     if not row:
         raise HTTPException(404, "Knowledge chunk not found")
+    require_visible_sources([row["source_id"]])
     context = store.adjacent_chunks(row["document_id"], int(row["chunk_index"]), radius=1)
     return ChunkDetailResponse(
         chunk_id=row["chunk_id"],

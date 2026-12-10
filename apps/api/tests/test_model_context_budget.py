@@ -20,7 +20,7 @@ from test_task_logs_streaming import chunk, setup_gateway, sse
 def test_reasoning_and_valid_json_survive_scoped_completion(tmp_path, monkeypatch, stage, deadline, mode, wire_param):
     def handler(request):
         payload = json.loads(request.content)
-        assert payload["max_tokens"] == 8192
+        assert payload["max_tokens"] == 3000
         assert {key: payload[key] for key in ("thinking", "reasoning_effort") if key in payload} == wire_param
         if payload.get("stream"):
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=sse(
@@ -100,12 +100,12 @@ def test_context_window_is_persisted_and_caps_requested_output(tmp_path, monkeyp
     gateway, _, token, events = setup_gateway(tmp_path, monkeypatch, handler)
     config = ProviderConfigRequest(
         name="内网模型", model_name="glm-5.3-flash", base_url="http://models.ascend.huawei.com/v1",
-        max_tokens=384000, context_window=262144, timeout_seconds=600, is_external=False,
+        max_tokens=384000, context_window=262144, timeout_seconds=1800, is_external=False,
         extra={"network_mode": "direct"},
     )
     stored = gateway.repository.upsert_provider(config.model_dump())
     assert stored["extra"]["context_window"] == _provider_response(stored).context_window == 262144
-    assert stored["timeout_seconds"] == 600 and stored["max_tokens"] == 384000
+    assert stored["timeout_seconds"] == 1800 and stored["max_tokens"] == 384000
     system = "根据材料写作"
     user = "规划内容" * 2000 + '{"metric":"800V DC","title":"测量结果"}' * 2000
     with cancellation_scope(token):

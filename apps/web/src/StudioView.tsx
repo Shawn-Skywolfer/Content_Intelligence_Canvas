@@ -1,3 +1,4 @@
+import { normalizeNumber } from "./numericInput";
 import { useEffect, useState, type FormEvent } from "react";
 import { api, downloadUrl, type Project, type Source, type StudioCitation, type StudioDraft, type StudioJob, type StudioReview } from "./api";
 import { getLocale, t, uiMessage } from "./i18n";
@@ -154,7 +155,7 @@ export default function StudioView({ kind, sources, project, transferred, onRevi
             <label>{t("内容方向与核心观点")}<textarea required rows={4} value={direction} onChange={(event) => setDirection(event.target.value)} /></label>
             <div className="studio-pair">
               <label>{t("语气风格")}<input value={tone} onChange={(event) => setTone(event.target.value)} placeholder={t("专业克制")} /></label>
-              <label>{t("字数上限")}<input type="number" min={1} max={100000} value={limit} onChange={(event) => setLimit(event.target.value)} /></label>
+              <label>{t("字数上限")}<input type="number" min={1} max={100000} value={limit} onChange={(event) => setLimit(normalizeNumber(event.target.value))} /></label>
             </div>
             <label>{t("成稿语言")}<select value={language} onChange={(event) => setLanguage(event.target.value as typeof language)}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label>
             <label className="check"><input type="checkbox" checked={deAi} onChange={(event) => setDeAi(event.target.checked)} />{t("去 AI 味")}</label>

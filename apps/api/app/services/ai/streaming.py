@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from threading import Event, Thread, Lock
@@ -13,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from app.services.ai.cancellation import CancellationToken, cancellation_scope, check_cancelled, current_token
+from app.services.ai.cancellation import CancellationToken, ModelWait, cancellation_scope, checkpoint_context, check_cancelled, current_token
 from app.services.ai.provider_health import ProviderHTTPError, ProviderUnavailable
 
 
@@ -84,7 +85,7 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
             report(f"正在通过{route}连接模型 · 第 {index + 1}/{len(routes)} 条线路 · 模型 {payload['model']}")
             received = False
             try:
-                with httpx.Client(trust_env=False, proxy=proxy, timeout=httpx.Timeout(timeout, connect=min(timeout, 12)),
+                with httpx.Client(trust_env=False, proxy=proxy, timeout=httpx.Timeout(timeout if math.isfinite(timeout) else None, connect=min(timeout, 12)),
                                   follow_redirects=True, verify=gateway._ssl_verification()) as client:
                     if token:
                         token.bind(client)
@@ -219,13 +220,14 @@ def _receive_stream(gateway: Any, url: str, *, headers: dict[str, str], payload:
 def _stream_timeouts(timeout: float) -> tuple[float, float]:
     if timeout < 30:
         return timeout, timeout
-    return min(max(timeout, 120), 240), min(max(timeout, 90), 180)
+    return max(timeout, 120), max(timeout, 90)
 
 
 def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: dict[str, Any],
                    timeout: float, network_mode: str, proxy_url: str | None,
                    proxy_username: str | None, proxy_password: str | None,
-                   deadline: float = 1800, metrics: dict[str, Any] | None = None) -> dict[str, Any]:
+                   deadline: float = 1800, metrics: dict[str, Any] | None = None,
+                   continuation_key: str | None = None, prefix: str = "") -> dict[str, Any]:
     """Keep socket reads and diagnostic persistence off the supervising task thread.
 
     Closing a Windows TLS stream is best effort: it must never be the mechanism
@@ -239,13 +241,20 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
     drained = Event()
     started = time.monotonic()
     activity: dict[str, Any] = {"last_content": started, "parts": []}
-    first_limit, ongoing_limit = _stream_timeouts(timeout)
-    metrics = {**(metrics or {}), "deadline_seconds": deadline,
-               "first_response_timeout_seconds": min(first_limit, deadline), "idle_timeout_seconds": ongoing_limit}
+    wait = ModelWait(token)
+    first_limit, ongoing_limit = (timeout, timeout) if wait.managed else _stream_timeouts(timeout)
+    metrics = {**(metrics or {}), "deadline_seconds": deadline if math.isfinite(deadline) else None,
+               "first_response_timeout_seconds": min(first_limit, deadline) if math.isfinite(first_limit) else None,
+               "idle_timeout_seconds": ongoing_limit if math.isfinite(ongoing_limit) else None}
+    generation = token and metrics.get("call_stage", "generation") == "generation"
+    if generation:
+        token.partial_output = prefix
+    saved_partial = prefix
+    partial_saved_at = started
 
     def update_partial(parts: list[str]) -> None:
-        if token and metrics.get("call_stage", "generation") == "generation":
-            token.partial_output = "".join(parts)
+        if generation and parts:
+            token.partial_output = gateway._append_continuation(prefix, "".join(parts))
 
     def emit(detail: str, metrics: dict[str, Any], level: str) -> None:
         if not stop.is_set():
@@ -271,7 +280,7 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
     def receive() -> None:
         try:
             with cancellation_scope(receiver_token):
-                result = _receive_stream(gateway, url, headers=headers, payload=payload, timeout=min(first_limit, deadline),
+                result = _receive_stream(gateway, url, headers=headers, payload=payload, timeout=math.inf if wait.managed else min(first_limit, deadline),
                                          network_mode=network_mode, proxy_url=proxy_url,
                                          proxy_username=proxy_username, proxy_password=proxy_password,
                                          activity=activity, emit=emit, stop=stop, metrics=metrics, update_partial=update_partial)
@@ -301,7 +310,11 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
                 last_content = activity["last_content"]
                 idle = now - last_content
                 idle_limit = ongoing_limit if last_content > started else first_limit
-                if idle < idle_limit and now - started < deadline:
+                if generation and token.partial_output != saved_partial and now - partial_saved_at >= 1:
+                    saved_partial = token.partial_output
+                    partial_saved_at = now
+                    checkpoint_context(partial_output=saved_partial, **({"continuation": {"key": continuation_key, "text": saved_partial}} if continuation_key else {}))
+                if not wait.expired(min(last_content + idle_limit, started + deadline), now=now):
                     continue
                 # Include code locations, never frame locals or request contents.
                 frames = sys._current_frames()
@@ -322,6 +335,7 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
                 return value
             raise value
     finally:
+        wait.close()
         stop.set()
         update_partial(activity["parts"])
         logs.put(None)
@@ -334,3 +348,5 @@ def request_stream(gateway: Any, url: str, *, headers: dict[str, str], payload: 
                 except Exception:
                     pass
             Thread(target=close, name="close-stalled-model", daemon=True).start()
+        if generation and token.partial_output != saved_partial and not token.event.is_set():
+            checkpoint_context(partial_output=token.partial_output, **({"continuation": {"key": continuation_key, "text": token.partial_output}} if continuation_key else {}))

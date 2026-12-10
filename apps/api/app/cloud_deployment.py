@@ -89,6 +89,7 @@ class SecurityHeadersMiddleware:
 
 
 def create_cloud_app() -> FastAPI:
+    from app.api.auth import router as auth_router
     from app.api.knowledge import router as knowledge
     from app.api.workspace import router as workspace
     from app.api.settings import router as settings_router
@@ -117,6 +118,7 @@ def create_cloud_app() -> FastAPI:
         logging.getLogger(__name__).exception("处理请求失败")
         return JSONResponse({"error": "服务器内部错误，请查看服务日志或任务 LOG"}, status_code=500)
 
+    app.include_router(auth_router)
     app.include_router(knowledge)
     app.include_router(workspace)
     app.include_router(settings_router)

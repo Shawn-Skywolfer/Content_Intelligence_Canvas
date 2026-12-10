@@ -53,6 +53,7 @@ function stageOf(system) {
   if (system.startsWith('你是基于企业 LLM Wiki')) return 'wiki-answer';
   if (system.startsWith('你是企业内容研究助手')) return 'research';
   if (system.startsWith('你是内容白板共创助手')) return 'board';
+  if (system.includes('只规划大纲')) return 'outline';
   if (system.startsWith('你是双语内容创作助手') && system.includes('视频号 / 短视频脚本')) return 'video';
   if (system.startsWith('你是内容简报的独立审阅者')) return 'brief-check';
   if (system.startsWith('你是中文内容白板的节点摘要助手')) return 'summary';
@@ -62,6 +63,8 @@ function stageOf(system) {
 function modelContent(stage, data) {
   switch (stage) {
     case 'test': return 'OK';
+    case 'outline': return { sections: Array.from({ length: Math.max(3, Math.ceil(data.duration_seconds / 120)) },
+      (_, index) => ({ title: '分段 ' + (index + 1), goal: '说明适用条件', evidence_ids: [1] })) };
     case 'wiki-guide':
       assert(data.agent_context['overview.md'] && data.agent_context['domain-map.md']);
       return { summary: '储能热监测与安全边界', domains: ['储能', '安全'] };
@@ -84,7 +87,8 @@ function modelContent(stage, data) {
       assert(data.selected_nodes.some(node => node.type === 'insight' && node.body));
       const original = data.wiki_evidence.find(item => item.text.includes(wikiQuote));
       assert(original?.source_id && original.chunk_id && original.path, 'Video input lacks the original Wiki evidence');
-      return videoScript;
+      const parts = videoScript.split(/(?=\n\n## )/);
+      return [parts.slice(0, 2).join(''), parts.slice(2, 4).join(''), parts.slice(4).join('')][data.section_index - 1];
     }
     default: throw new Error('No model response for ' + stage);
   }
@@ -93,6 +97,7 @@ function modelContent(stage, data) {
 async function startModel(t) {
   const calls = [], errors = [];
   let failPrimary = true;
+  let finishHeld;
   const url = await listen(t, async (req, res) => {
     try {
       assert.equal(req.url, '/v1/chat/completions');
@@ -100,33 +105,47 @@ async function startModel(t) {
       assert.equal(req.headers.authorization, 'Bearer ' + fixtureKey);
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const { model, messages } = JSON.parse(Buffer.concat(chunks));
+      const { model, messages, max_tokens, reasoning_effort } = JSON.parse(Buffer.concat(chunks));
       const user = messages.find(message => message.role === 'user').content;
       const stage = stageOf(messages.find(message => message.role === 'system')?.content);
-      const data = stage === 'test' ? null : JSON.parse(user);
-      const call = { model, stage, data };
+      const [original, tail] = user.split('\n\n从给定正文末尾');
+      const data = stage === 'test' ? null : JSON.parse(original);
+      const call = { model, stage, data, max_tokens, reasoning_effort, continuation: Boolean(tail) };
       calls.push(call);
-      if (stage === 'video' && model === 'internal_a' && failPrimary) {
+      if (stage === 'video' && model === 'internal_a' && failPrimary && data.section_index === 1) {
         call.status = 502;
         return send(res, 502, { error: { message: 'Controlled local upstream failure' } });
       }
-      if (stage === 'video' && model === 'internal_b' && data.writing_instruction === manualDirection) {
+      if (stage === 'video' && model === 'internal_b' && data.writing_instruction === manualDirection && data.section_index === 2) {
         call.stalled = true;
         // Hold the response open until the browser pauses the task.
         return;
       }
       const result = modelContent(stage, data);
-      send(res, 200, {
-        id: 'local-completion', model,
-        choices: [{ index: 0, message: { role: 'assistant', content: typeof result === 'string' ? result : JSON.stringify(result) }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 20, completion_tokens: 15, total_tokens: 35 },
-      });
+      function complete(content, finish_reason = 'stop') {
+        send(res, 200, {
+          id: 'local-completion', model,
+          choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason }],
+          usage: { prompt_tokens: 20, completion_tokens: 15, total_tokens: 35 },
+        });
+      }
+      if (stage === 'video' && data.writing_instruction.includes('测试继续等待') && data.section_index === 1) {
+        finishHeld = () => complete(result);
+        call.held = true;
+        return;
+      }
+      if (stage === 'video' && data.section_index === 1 && !data.writing_instruction.includes('测试继续等待')) {
+        if (max_tokens === 3000 && !tail) return complete('', 'length');
+        if (!tail) return complete(result.slice(0, 90), 'length');
+        return complete(result.slice(75));
+      }
+      complete(typeof result === 'string' ? result : JSON.stringify(result));
     } catch (error) {
       errors.push(error.message);
       send(res, 400, { error: { message: error.message } });
     }
   });
-  return { url: url + '/v1', calls, errors, allowPrimary: () => { failPrimary = false; } };
+  return { url: url + '/v1', calls, errors, allowPrimary: () => { failPrimary = false; }, releaseResponse: () => finishHeld?.() };
 }
 
 function pythonPath() {

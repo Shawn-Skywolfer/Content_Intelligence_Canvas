@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -12,7 +13,7 @@ from app.main import app
 def test_projects_archive_restore_delete_and_asset_lifecycle(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
     get_container.cache_clear()
-    client = TestClient(app)
+    client = sign_in(TestClient(app))
     first = client.post("/api/projects", json={"name": "甲项目", "idea": "甲项目的想法"}).json()
     other = client.post("/api/projects", json={"name": "乙项目", "idea": "乙项目的想法"}).json()
     first_id = first["id"]
@@ -57,7 +58,7 @@ def test_projects_archive_restore_delete_and_asset_lifecycle(tmp_path, monkeypat
 def test_custom_format_prompts_used_for_downstream_output(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
     get_container.cache_clear()
-    client = TestClient(app)
+    client = sign_in(TestClient(app))
     defaults = client.get("/api/content-formats").json()
     assert {item["id"] for item in defaults} == {"wechat", "video_script", "poster_campaign"}
     formats = [*defaults, {"id": "podcast", "name": "播客提纲", "positive_prompt": "用问答形式组织观点", "negative_prompt": "不要使用未经证实的数字"}]

@@ -1,8 +1,8 @@
 // Run after npm ci in apps/web. Requires Playwright with Chromium installed and backend dependencies.
 // CIC_E2E_PYTHON selects the Python interpreter; CIC_PLAYWRIGHT_MODULE can select a local Playwright installation.
-const { chromium } = require(process.env.CIC_PLAYWRIGHT_MODULE || 'playwright');
+const { chromium } = require(process.env.CIC_PLAYWRIGHT_MODULE || '../apps/web/node_modules/playwright');
 const { spawn } = require('node:child_process');
-const { mkdtempSync, readFileSync, mkdirSync, writeFileSync } = require('node:fs');
+const { mkdtempSync, readFileSync, realpathSync, mkdirSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -14,6 +14,7 @@ const webUrl = 'http://127.0.0.1:5178';
 const processes = [];
 const logs = [];
 let browser;
+let employee;
 
 function launch(command, args, cwd, extraEnv) {
   const child = spawn(command, args, { cwd, env: { ...process.env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -33,7 +34,7 @@ async function until(check, description) {
 }
 
 async function api(route, method = 'GET', body) {
-  const response = await fetch(`${apiUrl}${route}`, { method, headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const response = await fetch(`${apiUrl}${route}`, { method, headers: { 'Content-Type': 'application/json', ...(employee ? { 'X-Employee-Token': employee.token } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
   return response.status === 204 ? null : response.json();
 }
@@ -50,6 +51,7 @@ async function run() {
   launch(process.execPath, [path.join(root, 'apps/web/node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', '5178', '--strictPort'], path.join(root, 'apps/web'), { VITE_API_BASE: apiUrl });
   await until(() => api('/api/health'), '后端启动');
   await until(async () => (await fetch(webUrl)).ok, '前端启动');
+  employee = await api('/api/auth/employee/login', 'POST', { employee_id: '10000001' });
   const project = await api('/api/projects', 'POST', { name: '交互回归项目：人工智能数据中心（AIDC），会给储能企业带来哪些大机会？', idea: '研究供电方案', brief: '原始简报' });
   let canvas = await api(`/api/projects/${project.id}/canvas`);
   const group = canvas.nodes.find((node) => node.type === 'frame' && node.metadata.group_key === 'input');
@@ -63,7 +65,11 @@ async function run() {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
-  await page.goto(webUrl);
+  await page.addInitScript(({ employee_id, token }) => {
+   localStorage.setItem('cic.employee_id', employee_id);
+   localStorage.setItem('cic.employee_token', token);
+ }, employee);
+ await page.goto(webUrl);
   await page.getByRole('button', { name: /交互回归项目/ }).click();
   const groupNode = page.locator(`.react-flow__node[data-id="${group.id}"]`);
   await groupNode.waitFor();
@@ -198,7 +204,7 @@ async function run() {
   await page.getByRole('button', { name: '刷新知识库', exact: true }).click();
   await page.getByText('刷新完成', { exact: true }).waitFor({ timeout: 30000 });
   const source = (await api('/api/knowledge-sources'))[0];
-  assert.equal(source.root_path, vault);
+  assert.equal(realpathSync.native(source.root_path), realpathSync.native(vault));
   const original = await api('/api/knowledge/original', 'POST', { source_id: source.id, path: 'power.md' });
   assert.equal(original.text, wikiText);
   await page.getByRole('button', { name: '快速研究', exact: true }).click();
@@ -221,7 +227,7 @@ async function run() {
   await fullDialog.screenshot({ path: path.join(temporary, 'markdown-and-wiki-original.png') });
   await fullDialog.getByRole('button', { name: '收起全文', exact: true }).click();
   console.log(JSON.stringify({ v25_checks: 'passed', wiki_chars: original.content_chars, checks: ['目录警告清理与真实刷新', '研究默认20与数量提示', '完整节点GFM表格与代码', '原始Wiki完整展开'] }));
-  await require("./check_task_diagnostics.cjs")({ page, api, apiUrl, temporary, until });
+  await require("./check_task_diagnostics.cjs")({ page, api, apiUrl, employeeToken: employee.token, temporary, until });
   if (process.env.CIC_DEEPSEEK_TEST_KEY_FILE) {
     await page.setViewportSize({ width: 1600, height: 1100 });
     await page.getByRole('button', { name: '设置', exact: true }).click();

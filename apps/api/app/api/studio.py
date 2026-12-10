@@ -6,7 +6,7 @@ from email import policy
 from email.parser import BytesParser
 from urllib.parse import unquote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.container import get_container
@@ -16,7 +16,9 @@ from app.services.ai.provider_health import MODEL_WAIT_STAGES, friendly_model_er
 from app.services.studio import ComposeRequest, MAX_FILE_BYTES, ReviewRequest, extract_document
 
 
-router = APIRouter(prefix="/api/studio", tags=["studio"])
+from app.services.employee_auth import current_employee, employee_scope, require_owned, require_visible_sources
+
+router = APIRouter(prefix="/api/studio", tags=["studio"], dependencies=[Depends(employee_scope)])
 _tokens: dict[tuple[str, int], CancellationToken] = {}
 _lock = threading.Lock()
 
@@ -30,7 +32,7 @@ class SaveToProject(BaseModel):
 
 
 def _public_job(job):
-    return {key: value for key, value in job.items() if key not in {"request", "context_snapshot"}} | {
+    return {key: value for key, value in job.items() if key not in {"request", "context_snapshot", "owner_id"}} | {
         "stage_completed": job.get("stage_completed") or job.get("context_snapshot", {}).get("stage_completed"),
     }
 
@@ -54,9 +56,7 @@ def _provider(provider_id):
 
 def _job(job_id, *, include_snapshot=False):
     job = get_container().workspace.get_studio_job(job_id, include_snapshot=include_snapshot)
-    if not job:
-        raise HTTPException(404, "任务不存在")
-    return job
+    return require_owned(job, "任务不存在")
 
 
 def _run(container, job, provider, token):
@@ -120,11 +120,12 @@ def _start(kind, values):
     if not all(text.strip() for text in required):
         raise HTTPException(422, "请填写完整的撰写需求" if kind == "compose" else "请输入待审核文稿")
     try:
+        require_visible_sources(values.source_ids)
         container.studio.validate_sources(values.source_ids)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     provider = _provider(values.provider_id)
-    return _launch(container, container.workspace.create_studio_job(kind, values.model_dump(), _provider_view(provider), {}), provider)
+    return _launch(container, container.workspace.create_studio_job(kind, values.model_dump(), _provider_view(provider), {}, owner_id=current_employee()), provider)
 
 
 @router.post("/compose/start")
@@ -209,6 +210,7 @@ def resume_job(job_id: str, choice: ProviderChoice | None = None):
     provider = _provider(choice.provider_id if choice else None)
     container = get_container()
     try:
+        require_visible_sources(job["request"]["source_ids"])
         container.studio.validate_sources(job["request"]["source_ids"])
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -230,11 +232,12 @@ def revise_job(job_id: str, choice: ProviderChoice | None = None):
     provider = _provider(choice.provider_id if choice else None)
     container = get_container()
     try:
+        require_visible_sources(job["request"]["source_ids"])
         container.studio.validate_sources(job["request"]["source_ids"])
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return _launch(container, container.workspace.create_studio_job(
-        "revise", job["request"], _provider_view(provider), job["context_snapshot"],
+        "revise", job["request"], _provider_view(provider), job["context_snapshot"], owner_id=current_employee(),
     ), provider)
 
 
@@ -244,8 +247,7 @@ def save_to_project(job_id: str, request: SaveToProject):
     if job["kind"] not in {"compose", "revise"} or job["status"] != "completed":
         raise HTTPException(409, "请先生成完整文稿")
     repository = get_container().workspace
-    if not repository.get_project(request.project_id):
-        raise HTTPException(404, "项目不存在")
+    require_owned(repository.get_project(request.project_id), "项目不存在")
     result = job["result"]
     evidence = [
         {**ref, "excerpt": ref["quote"], "start_line": ref["lines"][0], "end_line": ref["lines"][-1]}

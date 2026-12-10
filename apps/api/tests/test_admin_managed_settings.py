@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import httpx
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -15,7 +16,7 @@ def test_managed_settings_require_admin_and_expose_only_safe_public_model_fields
     monkeypatch.setenv("CIC_ANALYTICS_ADMIN_PASS", "settings-test-password")
     get_container.cache_clear()
     try:
-        client, container = TestClient(app), get_container()
+        client, container = sign_in(TestClient(app)), get_container()
         assert client.get("/api/system/policy").json()["admin_managed_settings"] is True
         protected = {
             "/providers": ["GET", "POST"], "/providers/a": ["DELETE"], "/providers/a/activate": ["POST"],
@@ -60,7 +61,7 @@ def test_managed_settings_require_admin_and_expose_only_safe_public_model_fields
                             "reasoning_mode", "description", "priority", "health_status", "consecutive_failures",
                             "cooldown_remaining_seconds", "last_error_summary"}
         assert not any(secret in available.text for secret in ("private.example", "test-secret", "proxy-secret", "alice"))
-        project = container.workspace.create_project("托管任务", "查询")
+        project = container.workspace.create_project("托管任务", "查询", owner_id="10000001")
         job = container.workspace.create_magic_job(project["id"], ["node"], provider={"base_url": "https://private.example/v1", "network_mode": "custom_proxy"})
         container.workspace.update_magic_job(job["job_id"], detail="正在连接 https://private.example/v1",
                                              metrics={"endpoint": "http://proxy.example"})

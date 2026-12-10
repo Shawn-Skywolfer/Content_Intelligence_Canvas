@@ -22,6 +22,7 @@ def gateway_at(root):
 @pytest.mark.parametrize("blocked_stage", ["socket", "parsing"])
 def test_deadline_covers_socket_and_parsing_without_poisoning_parent(tmp_path, monkeypatch, blocked_stage):
     gateway, provider = gateway_at(tmp_path)
+    provider["timeout_seconds"] = .25
     released = Event()
     parent = CancellationToken()
     def request(*args, **kwargs):
@@ -86,9 +87,9 @@ def test_planning_budget_preserves_full_guides_and_final_generation_config(tmp_p
         gateway.complete("完整阅读", full_guides, provider=provider)
     gateway.complete("最终写作", "原始 Wiki", provider=provider)
     assert captured[0]["json_payload"]["messages"][1]["content"] == full_guides
-    assert captured[0]["json_payload"]["max_tokens"] == 16384
+    assert 16384 < captured[0]["json_payload"]["max_tokens"] < captured[1]["json_payload"]["max_tokens"]
     assert captured[0]["json_payload"]["thinking"] == {"type": "enabled"}
-    assert captured[0]["timeout"] == 240
+    assert captured[0]["timeout"] == 300
     assert 250000 < captured[1]["json_payload"]["max_tokens"] < 262144
     assert captured[1]["json_payload"]["thinking"] == {"type": "enabled"}
     assert provider["timeout_seconds"] == 300

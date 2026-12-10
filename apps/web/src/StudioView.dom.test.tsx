@@ -21,7 +21,7 @@ const draft: StudioJob = { ...common, kind: "compose", result: {
 const onReview = vi.fn();
 const props = { sources: [wiki], project: null, onReview, beforeBoard: async () => {}, onBoard: async () => {} };
 
-beforeEach(() => {
+beforeEach(() => { localStorage.setItem("cic.employee_id", "10000001"); localStorage.setItem("cic.employee_token", "employee-fixture");
   setLocale("zh-CN");
   history.replaceState(null, "", "/");
   sessionStorage.clear();

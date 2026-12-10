@@ -1,3 +1,4 @@
+import { normalizeNumber } from "./numericInput";
 import { t } from "./i18n";
 
 type RuntimeSettings = {
@@ -6,11 +7,11 @@ type RuntimeSettings = {
   stream_output: boolean;
   context_window: string;
   max_tokens: string;
-  timeout_seconds: number;
-  temperature: number;
+  timeout_seconds: string;
+  temperature: string;
   test_model: string;
-  test_timeout_seconds: number;
-  test_max_tokens: number;
+  test_timeout_seconds: string;
+  test_max_tokens: string;
   quota_url: string;
   quota_json_path: string;
   quota_unit: string;
@@ -81,7 +82,7 @@ export function ProviderRuntimeSettings({
             <label htmlFor="provider-context-window">{t("模型上下文窗口（token）")}</label>
             <input id="provider-context-window" required type="number" min="8192" max="2097152" step="1"
               list="provider-context-window-options" aria-describedby="provider-context-help" value={settings.context_window}
-              onChange={(event) => onChange({ context_window: event.target.value })} />
+              onChange={(event) => onChange({ context_window: normalizeNumber(event.target.value) })} />
             <datalist id="provider-context-window-options">
               <option value="65536" /><option value="131072" /><option value="262144" /><option value="393216" />
             </datalist>
@@ -91,19 +92,19 @@ export function ProviderRuntimeSettings({
             <label htmlFor="provider-max-output">{t("最大输出 token")}</label>
             <input id="provider-max-output" required type="number" min="1" max="393216" step="1"
               aria-describedby="provider-output-help" value={settings.max_tokens}
-              onChange={(event) => onChange({ max_tokens: event.target.value })} />
+              onChange={(event) => onChange({ max_tokens: normalizeNumber(event.target.value) })} />
             <p id="provider-output-help" className="provider-field-help">{t("包含思考和正文。发送请求时会按窗口剩余空间自动下调。")}</p>
           </div>
           <div className="provider-field">
             <label htmlFor="provider-request-timeout">{t("超时秒数")}</label>
-            <input id="provider-request-timeout" type="number" min="5" max="600" aria-describedby="provider-timeout-help"
-              value={settings.timeout_seconds} onChange={(event) => onChange({ timeout_seconds: Number(event.target.value) })} />
-            <p id="provider-timeout-help" className="provider-field-help">{t("正式模型请求的超时设置。短文本测试有独立时限。")}</p>
+            <input id="provider-request-timeout" type="number" min="5" step="1" required aria-describedby="provider-timeout-help"
+              value={settings.timeout_seconds} onChange={(event) => onChange({ timeout_seconds: normalizeNumber(event.target.value) })} />
+            <p id="provider-timeout-help" className="provider-field-help">{t("正式请求支持任意不小于 5 秒的整数。短文本测试有独立时限。")}</p>
           </div>
           <div className="provider-field">
             <label htmlFor="provider-temperature">{t("温度")}</label>
-            <input id="provider-temperature" type="number" min="0" max="2" step="0.1" aria-describedby="provider-temperature-help"
-              value={settings.temperature} onChange={(event) => onChange({ temperature: Number(event.target.value) })} />
+            <input id="provider-temperature" type="text" inputMode="decimal" required aria-describedby="provider-temperature-help"
+              value={settings.temperature} onChange={(event) => onChange({ temperature: normalizeNumber(event.target.value) })} />
             <p id="provider-temperature-help" className="provider-field-help">{t("降低温度让措辞更稳定，提高温度让表达更多样。")}</p>
           </div>
         </div>
@@ -126,12 +127,12 @@ export function ProviderRuntimeSettings({
                 <div className="provider-field">
                   <label htmlFor="provider-test-timeout">{t("每条线路测试超时（秒）")}</label>
                   <input id="provider-test-timeout" type="number" min="5" max="30" value={settings.test_timeout_seconds}
-                    onChange={(event) => onChange({ test_timeout_seconds: Number(event.target.value) })} />
+                    onChange={(event) => onChange({ test_timeout_seconds: normalizeNumber(event.target.value) })} />
                 </div>
                 <div className="provider-field">
                   <label htmlFor="provider-test-tokens">{t("测试输出上限（token）")}</label>
                   <input id="provider-test-tokens" type="number" min="64" max="512" value={settings.test_max_tokens}
-                    onChange={(event) => onChange({ test_max_tokens: Number(event.target.value) })} />
+                    onChange={(event) => onChange({ test_max_tokens: normalizeNumber(event.target.value) })} />
                 </div>
               </div>
               <button type="button" className="secondary" disabled={!canTest} onClick={onTest}>{t("短文本实测")}</button>

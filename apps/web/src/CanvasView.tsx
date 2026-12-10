@@ -1,3 +1,4 @@
+import { normalizeNumber, validInteger } from "./numericInput";
 import InfoTip from "./InfoTip";
 import { t, labels, useLocale, getLocale, uiMessage } from "./i18n";
 import { PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
@@ -5,7 +6,7 @@ import Markdown from "./MarkdownContent";
 import WikiEvidence from "./WikiEvidence";
 import CanvasToolbar from "./CanvasToolbar";
 import { boundWikiIds, WikiBindingFields, wikiLabel } from "./WikiBinding";
-import { ModelWait, ResumeWithModel, TaskModelPicker, useTaskModels } from "./TaskModel";
+import { ModelWait, ContinueWaitActions, ResumeWithModel, TaskModelPicker, useTaskModels } from "./TaskModel";
 
 import {
   applyNodeChanges, Background, Connection, ConnectionMode, Controls, Edge, EdgeChange, Handle,
@@ -20,6 +21,7 @@ function modelActivity(job: MagicJob) {
   const current = (job.events ?? []).filter((event) => event.attempt === (job.attempt ?? 1)).reverse();
   const switched = current.find((event) => event.metrics?.stage === "provider_failover");
   const latest = current.find((event) => typeof event.metrics?.call_id === "string");
+  if (job.awaiting_wait) return { notice: switched?.detail, wait: job.wait_seconds ?? 0 };
   const waiting = latest && ["connecting", "waiting", "reasoning", "output"].includes(String(latest.metrics?.stage));
   return { notice: switched?.detail, wait: waiting ? Number(latest?.metrics?.elapsed_seconds ?? 0) : 0 };
 }
@@ -252,6 +254,9 @@ function TaskDetails({ job, nodes, formats, controls, pending, message, onClose,
       {message && <p className="settings-feedback" role="status">{message}</p>}
       <p>{job.job_id}</p><p>{t("创建于")} {new Date(job.created_at).toLocaleString(getLocale())}  {t("· 更新于")} {job.updated_at ? new Date(job.updated_at).toLocaleString(getLocale()) : t("未记录")}</p>
       <div className="task-detail-summary"><strong>{uiMessage(job.phase)} · {job.progress}%</strong><p>{uiMessage(job.detail)}</p>{job.error && <p className="settings-error">{t("完整错误：")}{uiMessage(job.error)}</p>}</div>
+      {job.status === "running" && job.partial_output && <details className="evidence-panel">
+        <summary>{t("已接收正文")}</summary><Markdown>{job.partial_output}</Markdown>
+      </details>}
       {Boolean((job.result as Record<string, unknown> | null)?.completed_draft) && <details className="evidence-panel"><summary>{t("已保存的完整草稿（尚未通过简报核对）")}</summary><p>{t("这是模型已完整返回的版本。后续审阅或修订尚未完成，请勿视为最终定稿。")}</p><Markdown>{String((job.result as Record<string, unknown>).completed_draft)}</Markdown></details>}
       {job.result?.failure && <div className="settings-error"><strong>{job.result.failure.http_status == null ? t("未收到 HTTP 响应") : `HTTP ${job.result.failure.http_status}`} · {job.result.failure.operation}</strong><p>{uiMessage(job.result.failure.reason)}</p><p>{t("处理建议：")}{uiMessage(job.result.failure.suggestion)}</p><p>{t("请求地址：")}{job.result.failure.endpoint}</p></div>}
       <p>{t("本次调用：")}{job.provider?.name || t("旧版未记录")} · {job.provider?.model_name || t("模型未记录")} · {NETWORK_LABELS[job.provider?.network_mode || ""] || t("网络未记录")}</p>
@@ -842,8 +847,8 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
       return node?.type === "frame" ? (Array.isArray(node.metadata.member_ids) ? node.metadata.member_ids as string[] : []) : [id];
     }))];
     if (!inputs.length) { setStatus(t("分组中没有可加工的节点")); return; }
-    if (magicType === "output" && contentFormat === "video_script" && (!contentDuration.trim() || !Number.isInteger(Number(contentDuration)) || Number(contentDuration) < 15 || Number(contentDuration) > 600)) {
-      setStatus(t("目标时长：请输入 15–600 秒范围内的整数")); return;
+    if (magicType === "output" && contentFormat === "video_script" && !validInteger(contentDuration, 15)) {
+      setStatus(t("目标时长须为不小于 15 秒的整数")); return;
     }
     const submittedDraftKey = draftKey;
     setSubmittingMagic(true);
@@ -857,6 +862,15 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
       setStatus(t("已启动生成任务：{0}", job.job_id));
       setDrafts((current) => { const next = { ...current }; delete next[submittedDraftKey]; return next; });
     } catch (error) { setStatus(errorText(error)); } finally { setSubmittingMagic(false); }
+  }
+
+  async function continueWaiting(jobId: string, seconds: number) {
+    try {
+      const updated = await api.continueMagicWait(jobId, seconds);
+      setMagicJobs((current) => current.map((item) => item.job_id === jobId ? updated : item));
+    } catch (error) {
+      setStatus(errorText(error));
+    }
   }
 
   async function taskAction(jobId: string, action: "pause" | "cancel" | "resume", values?: Record<string, unknown>) {
@@ -899,7 +913,8 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
 
   function taskControls(job: MagicJob) {
     const pending = taskOperations.includes(job.job_id);
-    return <>{job.status === "running" && <button className="text-button" disabled={pending} onClick={() => void taskAction(job.job_id, "pause")}>{t("暂停")}</button>}
+    return <>{job.status === "running" && <button className="text-button" disabled={pending} onClick={() => void taskAction(job.job_id, "pause")}>{t(job.awaiting_wait ? "暂停并换模型" : "暂停")}</button>}
+      {job.status === "running" && job.awaiting_wait && <ContinueWaitActions job={job} onContinue={(seconds) => continueWaiting(job.job_id, seconds)} />}
       {["running", "paused", "failed"].includes(job.status) && <button className="text-button danger" disabled={pending} onClick={() => void taskAction(job.job_id, "cancel")}>{t("取消")}</button>}
       {["paused", "failed", "cancelled"].includes(job.status) && <button className="text-button" disabled={pending} onClick={() => void taskAction(job.job_id, "resume")}>{job.status === "paused" ? t("继续") : t("重试")}</button>}
       <button className="text-button" onClick={() => { setTaskMessage(""); setTaskDetailId(job.job_id); }}>{t("查看详情")}</button>
@@ -1046,7 +1061,7 @@ export default function CanvasView({ project, sources, onProjectChanged, canvas,
           <label>{t("新节点类型")}<select value={magicType} onChange={(event) => updateDraft({ type: event.target.value })}><option value="insight">{t("洞察")}</option><option value="challenge">{t("质疑")}</option><option value="creative_pattern">{t("创意模式")}</option><option value="note">{t("笔记")}</option><option value="output">{t("内容输出")}</option></select></label>
           <TaskModelPicker models={models} value={modelId} onChange={setModelId} disabled={submittingMagic} />
           {WEB_SEARCH_TYPES.has(magicType) && <label className="check"><input type="checkbox" checked={webSearch} onChange={(event) => updateDraft({ web: event.target.checked })} />{t("检索网络资料（自动选择：优先 DeepSeek，其次搜索 MCP，并与 Wiki 资料综合）")}</label>}
-          {magicType === "output" && <><label>{t("内容输出形态")}<select value={contentFormat} onChange={(event) => updateDraft({ format: event.target.value })}>{contentFormats.map((format) => <option key={format.id} value={format.id}>{t(format.name)}</option>)}</select></label>{contentFormat === "video_script" && <label>{t("目标时长（秒）")}<input type="number" min="15" max="600" value={contentDuration} step="1" onChange={(event) => updateDraft({ duration: event.target.value.replace(/^0+(?=\d)/, "") })} /></label>}<InfoTip>{t("默认 Prompt 在“设置 → 内容输出形态与 Prompt”中配置，此处填写本次加工要求。")}</InfoTip></>}
+          {magicType === "output" && <><label>{t("内容输出形态")}<select value={contentFormat} onChange={(event) => updateDraft({ format: event.target.value })}>{contentFormats.map((format) => <option key={format.id} value={format.id}>{t(format.name)}</option>)}</select></label>{contentFormat === "video_script" && <div><label>{t("目标时长（秒）")}<input type="number" min="15" aria-describedby="canvas-duration-help" value={contentDuration} step="1" onChange={(event) => updateDraft({ duration: normalizeNumber(event.target.value) })} /></label><small id="canvas-duration-help">{t("支持任意不小于 15 秒的整数。")}</small></div>}<InfoTip>{t("默认 Prompt 在“设置 → 内容输出形态与 Prompt”中配置，此处填写本次加工要求。")}</InfoTip></>}
           <label>{magicType === "output" ? t("正向 Prompt（要做的事情）") : t("处理要求")}<textarea value={magic} onChange={(event) => updateDraft({ magic: event.target.value })} placeholder={t("例如：结合上游证据补充案例，调整为更有节奏的表达，并保留事实边界。")} /></label>
           {magicType === "output" && <label>{t("负向 Prompt（不要做的事情）")}<textarea value={magicNegativePrompt} onChange={(event) => updateDraft({ negative: event.target.value })} placeholder={t("例如：不要编造案例；不要使用夸张标题；不要忽略证据不足的部分。")} /></label>}
           {magicJobs.filter((job) => job.status === "running" && job.node_ids.some((id) => selectedIds.includes(id))).map((job) => <div key={job.job_id}>

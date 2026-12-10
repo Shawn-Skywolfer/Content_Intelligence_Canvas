@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from app.api import workspace as routes
 from app.repositories.workspace import WorkspaceRepository
 from app.schemas.workspace import MagicRequest
-from app.services.ai.cancellation import check_cancelled
+from app.services.ai.cancellation import CancellationToken, check_cancelled
 from app.services.ai.gateway import AIProviderGateway, provider_scope
 from app.services.ai.secret_store import LocalSecretStore
 
@@ -119,6 +119,7 @@ def test_watchdog_stops_a_task_stalled_before_model_call_and_rejects_late_output
     monkeypatch.setattr(routes, "get_container", lambda: SimpleNamespace(workspace=repo, workflow=Workflow()))
     monkeypatch.setattr(routes, "MAGIC_IDLE_SECONDS", .15)
     monkeypatch.setattr(routes, "MAGIC_WATCH_INTERVAL", .02)
+    monkeypatch.setattr(routes, "_wait_token", lambda *_: CancellationToken())
     before = len(repo.get_canvas(project["id"])["nodes"])
     job = routes.start_magic_job(project["id"], MagicRequest(node_ids=[source["id"]], instruction="对比研究"))
     try:

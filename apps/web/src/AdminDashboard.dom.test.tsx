@@ -42,7 +42,7 @@ function requestsTo(suffix: string) {
   return fetchMock.mock.calls.filter(([input]) => new URL(String(input), location.origin).pathname.endsWith(suffix));
 }
 
-beforeEach(() => {
+beforeEach(() => { localStorage.setItem("cic.employee_id", "10000001"); localStorage.setItem("cic.employee_token", "employee-fixture");
   history.replaceState(null, "", "#/admin");
   sessionStorage.clear();
   setLocale("zh-CN");

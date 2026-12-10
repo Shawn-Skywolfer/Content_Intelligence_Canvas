@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -14,7 +15,7 @@ def _client(tmp_path: Path, monkeypatch) -> tuple[TestClient, Path]:
     data_dir = tmp_path / "data"
     monkeypatch.setenv("CIC_DATA_DIR", str(data_dir))
     get_container.cache_clear()
-    return TestClient(app), data_dir
+    return sign_in(TestClient(app)), data_dir
 
 
 def test_canvas_self_repairs_and_draft_is_saved_only_on_confirmation(tmp_path: Path, monkeypatch) -> None:

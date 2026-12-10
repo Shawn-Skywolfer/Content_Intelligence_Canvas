@@ -9,6 +9,7 @@ from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.domain.knowledge import KnowledgeHit
@@ -28,7 +29,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("CIC_ADMIN_MANAGED_KNOWLEDGE", raising=False)
     monkeypatch.delenv("CIC_SERVER_MODE", raising=False)
     get_container.cache_clear()
-    yield TestClient(app)
+    yield sign_in(TestClient(app))
     get_container.cache_clear()
 
 
@@ -88,7 +89,8 @@ def test_admin_auth_policy_and_managed_writes(client, admin, tmp_path, monkeypat
         assert result.status_code == 403, result.text
         assert "#/admin" in result.json()["detail"]
     assert client.get(PUBLIC).json() == []
-    assert client.post(PUBLIC, headers=admin, json={"name": "Wiki", "root_path": str(tmp_path)}).status_code == 200
+    upload(client, admin, {"wiki.md": "# Shared content"}, auto_parse=False)
+    assert len(client.get(PUBLIC).json()) == 1
     backup = client.get("/api/settings/export").json()
     assert client.post("/api/settings/import", json=backup).status_code == 403
     assert client.put("/api/admin/knowledge-settings", headers=admin, json={"admin_managed_knowledge": False}).status_code == 200

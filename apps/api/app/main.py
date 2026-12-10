@@ -6,6 +6,7 @@ import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.auth import router as auth_router
 from app.api.analytics import router as analytics_router
 from app.api.knowledge import router as knowledge_router
 from app.api.settings import router as settings_router
@@ -26,6 +27,7 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Disposition"],
 )
+app.include_router(auth_router)
 app.include_router(knowledge_router)
 app.include_router(workspace_router)
 app.include_router(settings_router)

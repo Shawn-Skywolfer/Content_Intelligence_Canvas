@@ -35,6 +35,19 @@ REASONS = {
 MODEL_WAIT_STAGES = frozenset({"connecting", "waiting", "reasoning", "output"})
 
 
+def recoverable_batch_error(exc: Exception) -> bool:
+    if isinstance(exc, (ValueError, TimeoutError, httpx.TimeoutException)):
+        return True
+    if isinstance(exc, ProviderUnavailable):
+        return exc.reason in {"budget", "timeout", "empty"}
+    if isinstance(exc, ProviderHTTPError):
+        return exc.status in {408, 413, 504} or (
+            exc.status in {400, 422}
+            and any(term in str(exc).lower() for term in ("context", "token", "length", "上下文"))
+        )
+    return False
+
+
 def failure_summary(exc: Exception) -> str | None:
     if isinstance(exc, ProviderHTTPError):
         return TRANSIENT_HTTP.get(exc.status)

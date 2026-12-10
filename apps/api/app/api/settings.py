@@ -8,7 +8,9 @@ from pydantic import ValidationError
 
 from fastapi import APIRouter, HTTPException, Request
 
-from app.api.knowledge import require_knowledge_write
+from app.api.knowledge import knowledge_policy, require_knowledge_write, save_personal_source
+from app.schemas.knowledge import CreateKnowledgeSourceRequest
+from app.services.employee_auth import authenticate, visible_source
 from app.api.system import admin_only, managed_only, settings_are_managed
 
 from app.container import get_container
@@ -305,7 +307,9 @@ def delete_provider(provider_id: str) -> None:
 @router.get("/settings/export", dependencies=managed_only)
 @router.post("/admin/settings/export", dependencies=admin_only)
 @router.post("/settings/export", dependencies=managed_only)
-def export_settings() -> dict[str, Any]:
+def export_settings(request: Request = None) -> dict[str, Any]:
+    admin = request is None or request.scope["route"].path.startswith("/api/admin/")
+    employee_id = None if admin else authenticate(request)
     container = get_container()
     providers = []
     for provider in container.workspace.list_providers():
@@ -330,7 +334,7 @@ def export_settings() -> dict[str, Any]:
         "exported_at": datetime.utcnow().isoformat() + "Z",
         "includes_plaintext_secrets": True,
         "providers": providers, "active_provider_id": active["id"] if active else None,
-        "knowledge_sources": [{"name": s["name"], "root_path": s["root_path"]} for s in container.manifest.list_sources()],
+        "knowledge_sources": [{"name": s["name"], "root_path": s["root_path"]} for s in container.manifest.list_sources() if visible_source(s, employee_id)],
         "mcp_search": mcp,
         "deepseek_web": deepseek,
         "global_network": network,
@@ -369,8 +373,12 @@ def import_settings(backup: dict[str, Any], request: Request = None) -> dict[str
             raise ValueError("知识源名称无效")
     except (KeyError, TypeError, ValueError, ValidationError) as exc:
         raise HTTPException(422, f"导入文件校验失败：{exc}") from exc
-    if request is not None and sources:
-        require_knowledge_write(request)
+    admin = request is not None and request.scope["route"].path.startswith("/api/admin/")
+    employee_id = authenticate(request) if request is not None and not admin else None
+    if sources and not admin:
+        require_knowledge_write()
+        if request is not None and knowledge_policy()["server_mode"]:
+            raise HTTPException(422, "服务器模式请上传 Wiki ZIP")
     container = get_container()
     if network:
         NetworkSettings(container.workspace, container.secrets).save(network.model_dump())
@@ -385,7 +393,11 @@ def import_settings(backup: dict[str, Any], request: Request = None) -> dict[str
     for name, path in sources:
         if path.is_dir():
             path = path.resolve()
-            container.manifest.upsert_source(source_id_for_path(path), name, str(path))
+            if employee_id:
+                save_personal_source(CreateKnowledgeSourceRequest(name=name, root_path=str(path)), employee_id)
+            elif not any(source["owner_id"] and Path(source["root_path"]).resolve() == path
+                         for source in container.manifest.list_sources()):
+                container.manifest.upsert_source(source_id_for_path(path), name, str(path))
         else:
             missing_paths.append(str(path))
     active_id = backup.get("active_provider_id")
@@ -410,6 +422,8 @@ def discover_models(request: ProviderModelDiscoveryRequest) -> dict[str, Any]:
             "proxy_password": request.proxy_password,
         },
     }
+    if provider and (provider.get("extra") or {}).get("unlimited_timeout") is True:
+        values["extra"]["unlimited_timeout"] = True
     if provider and not request.api_key:
         values["secret_ref"] = provider.get("secret_ref")
     if provider and not request.proxy_password:

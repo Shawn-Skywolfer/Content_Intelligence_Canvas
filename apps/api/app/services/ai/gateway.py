@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+from hashlib import sha256
 import logging
 import os
 import re
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import httpx
-from app.services.ai.cancellation import check_cancelled, current_token
+from app.services.ai.cancellation import ModelWait, check_cancelled, checkpoint_context, context_snapshot, current_token
 from app.services.ai.context_budget import (
     MIN_OUTPUT_TOKENS, context_window, estimate_tokens, safety_margin,
 )
@@ -23,7 +25,7 @@ from app.services.ai.context_budget import (
 from app.repositories.workspace import WorkspaceRepository
 from app.services.ai.secret_store import LocalSecretStore
 from app.services.ai.provider_health import (
-    ProviderHealthTracker, ProviderHTTPError, ProviderUnavailable, failure_summary, provider_name,
+    ProviderHealthTracker, ProviderHTTPError, ProviderUnavailable, failure_summary, provider_name, recoverable_batch_error,
 )
 
 
@@ -43,8 +45,9 @@ class ModelRequestTimeout(ProviderUnavailable):
 
 
 @contextmanager
-def completion_scope(stage: str, *, timeout: float | None = None, max_tokens: int | None = None):
-    marker = _completion_policy.set({"stage": stage, "timeout": timeout, "max_tokens": max_tokens})
+def completion_scope(stage: str, *, timeout: float | None = None, max_tokens: int | None = None,
+                     repair_json: bool = True):
+    marker = _completion_policy.set({"stage": stage, "timeout": timeout, "max_tokens": max_tokens, "repair_json": repair_json})
     try:
         yield
     finally:
@@ -286,13 +289,13 @@ class AIProviderGateway:
         token = current_token()
         routes = cls._network_routes(url, network_mode, proxy_url, proxy_username, proxy_password)
         route_timeout = float(timeout)
-        request_timeout = httpx.Timeout(route_timeout, connect=min(route_timeout, 12.0))
+        request_timeout = httpx.Timeout(route_timeout if math.isfinite(route_timeout) else None, connect=min(route_timeout, 12.0))
         for index, (label, proxy) in enumerate(routes):
             check_cancelled()
             if token and token.on_network:
                 token.on_network(f"正在通过{label}连接模型接口：{url}")
             if token and token.on_telemetry:
-                token.on_telemetry(f"连接线路：{label}", {"route": label, "route_timeout_seconds": route_timeout,
+                token.on_telemetry(f"连接线路：{label}", {"route": label, "route_timeout_seconds": route_timeout if math.isfinite(route_timeout) else None,
                                    "route_index": index + 1, "route_count": len(routes)}, "info")
             if progress:
                 progress(f"正在通过{label}连接并等待模型响应（第 {index + 1}/{len(routes)} 条线路）")
@@ -399,7 +402,7 @@ class AIProviderGateway:
                 "GET",
                 self._models_url(provider["base_url"]),
                 headers=self._headers(provider),
-                timeout=provider.get("timeout_seconds", 60),
+                timeout=math.inf if (provider.get("extra") or {}).get("unlimited_timeout") is True else provider.get("timeout_seconds", 60),
                 network_mode=network_mode,
                 proxy_url=proxy_url,
                 proxy_username=proxy_username,
@@ -567,7 +570,8 @@ class AIProviderGateway:
         if not provider:
             raise RuntimeError("尚未配置可用的大模型")
         input_tokens = estimate_tokens(system) + estimate_tokens(user) + 24
-        if task and provider.get("id") and self.health.status(provider["id"])["health_status"] == "cooldown":
+        wiki_batch = _completion_policy.get().get("stage") == "wiki_map"
+        if task and not wiki_batch and provider.get("id") and self.health.status(provider["id"])["health_status"] == "cooldown":
             replacement = task.switch(self, provider, "模型正在冷却", input_tokens=input_tokens)
             if replacement is None:
                 raise ProviderUnavailable("模型正在冷却，可换用其他模型继续或稍后重试", reason="cooldown")
@@ -582,6 +586,8 @@ class AIProviderGateway:
                 result = self._complete_for_provider(system, user, provider)
             except Exception as exc:
                 check_cancelled()
+                if wiki_batch and recoverable_batch_error(exc):
+                    raise
                 summary = failure_summary(exc)
                 if not summary or not provider_id:
                     raise
@@ -601,13 +607,16 @@ class AIProviderGateway:
         check_cancelled()
         policy = _completion_policy.get()
         stage = policy.get("stage", "generation")
-        timeout = float(provider.get("timeout_seconds", 60))
+        extra = provider.get("extra") or {}
+        configured_timeout = float(provider.get("timeout_seconds", 60))
+        timeout = math.inf if extra.get("unlimited_timeout") is True else configured_timeout
+        token = current_token()
+        if token:
+            timeout = max(timeout, token.minimum_wait_seconds)
         requested_tokens = int(provider.get("max_tokens", 3000))
         if policy:
-            timeout = policy["timeout"] if policy["timeout"] is not None else max(
-                PLANNING_TIMEOUTS.get(stage, 150), min(timeout, 240),
-            )
-            requested_tokens = policy["max_tokens"] or max(8192, min(requested_tokens, 16384))
+            timeout = max(timeout, policy["timeout"] or PLANNING_TIMEOUTS.get(stage, 0 if stage == "json" else 150))
+            requested_tokens = max(requested_tokens, policy["max_tokens"] or 0)
         window = context_window(provider)
         input_tokens = estimate_tokens(system) + estimate_tokens(user) + 24
         available = window - input_tokens - safety_margin(window)
@@ -629,38 +638,119 @@ class AIProviderGateway:
             "max_tokens": output_tokens,
             **self._reasoning_payload(provider),
         }
-        token = current_token()
         stream = bool(token and token.on_telemetry and (provider.get("extra") or {}).get("stream_output"))
         if stream:
             from app.services.ai.streaming import ThinkingUnsupported, request_stream, StreamUnsupported
-        while stream:
-            try:
-                response_payload = request_stream(
-                    self, self._chat_url(provider["base_url"]), headers=self._headers(provider), payload=payload,
-                    timeout=timeout, deadline=timeout if policy else 1800, metrics=budget, network_mode=network_mode,
-                    proxy_url=proxy_url, proxy_username=proxy_username, proxy_password=proxy_password,
+        def send():
+            nonlocal stream
+            metrics = {**budget, "max_tokens": payload["max_tokens"]}
+            while stream:
+                try:
+                    return request_stream(
+                        self, self._chat_url(provider["base_url"]), headers=self._headers(provider), payload=payload,
+                        timeout=timeout, deadline=timeout if policy or (token and token.allow_continue_wait) else max(timeout, 1800),
+                        metrics=metrics, network_mode=network_mode,
+                        proxy_url=proxy_url, proxy_username=proxy_username, proxy_password=proxy_password,
+                        continuation_key=key if stage == "generation" else None, prefix=body,
+                    )
+                except ThinkingUnsupported:
+                    payload.pop("thinking", None)
+                except StreamUnsupported:
+                    stream = False
+            return self._complete_response(provider, payload, network_mode, proxy_url,
+                                           proxy_username, proxy_password, timeout, metrics, bool(policy))
+
+        trace = {"provider": provider["name"], "model": provider["model_name"]}
+        key = sha256(f"{system}\0{user}".encode()).hexdigest()
+        saved = context_snapshot().get("continuation") or {}
+        body = saved.get("text", "") if saved.get("key") == key and stage == "generation" else ""
+        if token and stage == "generation":
+            token.partial_key, token.partial_output = key, body
+        rounds = 0
+        while True:
+            check_cancelled()
+            if body:
+                tail_limit = max(1, min(4000, (available - MIN_OUTPUT_TOKENS) // 3))
+                tail = body[-tail_limit:]
+                continuation = (
+                    "从给定正文末尾无缝续写，只输出后续正文，不要重复前文。保持结构、语气与引用编号。"
+                    f"\n\n已生成正文末尾：\n{tail}"
                 )
-                break
-            except ThinkingUnsupported:
-                payload.pop("thinking")
-            except StreamUnsupported:
-                stream = False
-        else:
-            response_payload = self._complete_response(provider, payload, network_mode, proxy_url,
-                                                       proxy_username, proxy_password, timeout, budget, bool(policy))
-        choice = (response_payload.get("choices") or [{}])[0]
-        text = self._extract_content(response_payload)
-        if not text.strip():
-            if choice.get("finish_reason") == "length" or self._has_reasoning(response_payload):
-                raise ProviderUnavailable("模型输出额度耗尽，尚未返回正文（思考过程占用了输出预算）。请提高最大输出 token，或关闭思考模式后重试", reason="budget")
-            raise ProviderUnavailable("大模型返回了空内容", reason="empty")
-        if choice.get("finish_reason") == "length":
-            raise ProviderUnavailable("模型达到输出或上下文长度上限，结果不完整。请提高最大输出 token 或缩小上下文后重试", reason="budget")
-        return text, {"provider": provider["name"], "model": provider["model_name"]}
+                payload["messages"] = [{"role": "system", "content": system},
+                                       {"role": "user", "content": user + "\n\n" + continuation}]
+            room = available - (estimate_tokens(continuation) + 16 if body else 0)
+            if room < min(requested_tokens, MIN_OUTPUT_TOKENS):
+                raise ProviderUnavailable("续写可用上下文不足，请扩大模型上下文窗口后继续", reason="budget")
+            payload["max_tokens"] = min(requested_tokens, room)
+            effort = payload.get("reasoning_effort", "high")
+            lower = ["medium", "low", "off"] if effort == "high" else ["low", "off"] if effort == "medium" else ["off"]
+            if "reasoning_effort" not in payload:
+                lower = ["off"]
+            if payload.get("thinking") == {"type": "disabled"}:
+                lower = []
+            response = send()
+            text = self._extract_content(response)
+            reason = (response.get("choices") or [{}])[0].get("finish_reason")
+            for recovery in [None, *lower]:
+                if text.strip() or (reason != "length" and not self._has_reasoning(response)):
+                    break
+                if recovery is None and payload["max_tokens"] == room:
+                    continue
+                payload["max_tokens"] = room
+                if recovery == "off":
+                    payload.pop("reasoning_effort", None)
+                    payload["thinking"] = {"type": "disabled"}
+                elif recovery:
+                    payload["reasoning_effort"] = recovery
+                response = send()
+                text = self._extract_content(response)
+                reason = (response.get("choices") or [{}])[0].get("finish_reason")
+            if not text.strip():
+                exhausted = reason == "length" or self._has_reasoning(response)
+                raise ProviderUnavailable("模型输出额度耗尽，尚未返回正文（思考过程占用了输出预算）" if exhausted else "大模型返回了空内容",
+                                          reason="budget" if exhausted else "empty")
+            if stage == "generation":
+                body = self._append_continuation(body, text)
+                if reason == "length":
+                    if token:
+                        token.partial_output = body
+                    checkpoint_context(continuation={"key": key, "text": body}, partial_output=body)
+                    rounds += 1
+                    if rounds <= 6:
+                        continue
+                else:
+                    if token:
+                        token.partial_key, token.partial_output = None, ""
+                    checkpoint_context(continuation=None, partial_output=None)
+                    return body, trace
+            elif reason != "length":
+                return text, trace
+            raise ProviderUnavailable("模型达到输出或上下文长度上限，结果不完整。可从已保存进度继续", reason="budget")
+
+    @staticmethod
+    def _append_continuation(prefix: str, part: str) -> str:
+        if not prefix:
+            return part
+        start = part.lstrip()
+        for width in range(min(len(prefix), len(start), 4000), 5, -1):
+            if prefix.endswith(start[:width]):
+                return prefix + start[width:]
+        return prefix + part
+
+    def active_provider(self) -> dict[str, Any] | None:
+        task = _task_failover.get()
+        return (task.provider if task else None) or _task_provider.get() or self.repository.active_provider()
 
     def context_window(self) -> int:
-        task = _task_failover.get()
-        return context_window((task.provider if task else None) or _task_provider.get() or self.repository.active_provider())
+        return context_window(self.active_provider())
+
+    def wiki_map_concurrency(self) -> int:
+        provider = self.active_provider() or {}
+        default = 6 if provider.get("is_external") else 3
+        try:
+            return min(8, max(1, int((provider.get("extra") or {}).get("wiki_map_concurrency", default))))
+        except (ValueError, TypeError):
+            return default
 
     def _complete_response(self, provider: dict[str, Any], payload: dict[str, Any], network_mode: str,
                            proxy_url: str | None, username: str | None, password: str | None,
@@ -676,10 +766,11 @@ class AIProviderGateway:
         token = CancellationToken()
         stop = Event()
         started = time.monotonic()
-        deadline = timeout if scoped else max(30, timeout + 30)
+        deadline = timeout if scoped or (parent and parent.allow_continue_wait) else max(30, timeout + 30)
+        wait = ModelWait(parent)
         call_id = uuid.uuid4().hex[:12]
         state = {**budget, "call_id": call_id, "app_version": "0.3.32",
-                 "deadline_seconds": deadline, "model": payload["model"],
+                 "deadline_seconds": deadline if math.isfinite(deadline) else None, "model": payload["model"],
                  "input_chars": sum(len(message["content"]) for message in payload["messages"]), "stage": "connecting"}
         logs: Queue = Queue(maxsize=128)
         drained = Event()
@@ -709,7 +800,7 @@ class AIProviderGateway:
         token.on_telemetry = emit
         def waiting() -> None:
             while not stop.wait(5):
-                emit(f"等待模型完整结果 · 已用 {int(time.monotonic() - started)} 秒 · 本次时限 {int(deadline)} 秒", {"stage": "waiting"})
+                emit(f"等待模型完整结果 · 已用 {int(time.monotonic() - started)} 秒", {"stage": "waiting"})
         writer = Thread(target=persist, name="ai-nonstream-log", daemon=True)
         writer.start()
         Thread(target=waiting, name="ai-nonstream-progress", daemon=True).start()
@@ -749,7 +840,7 @@ class AIProviderGateway:
                 try:
                     with cancellation_scope(token):
                         response = self._request_chat(self._chat_url(provider["base_url"]), payload,
-                                                      headers=self._headers(provider), timeout=timeout,
+                                                      headers=self._headers(provider), timeout=math.inf if wait.managed else timeout,
                                                       network_mode=network_mode, proxy_url=proxy_url,
                                                       proxy_username=username, proxy_password=password)
                         if outcome.empty() and not stop.is_set():
@@ -770,7 +861,7 @@ class AIProviderGateway:
                     ok, response = outcome.get(timeout=.2)
                     break
                 except Empty:
-                    if time.monotonic() - started >= deadline:
+                    if wait.expired(started + deadline):
                         frames = sys._current_frames()
                         locations = []
                         for thread in (reader, writer):
@@ -784,6 +875,7 @@ class AIProviderGateway:
                 raise response
             return response
         finally:
+            wait.close()
             # Flush normally, but never let SQLite/log persistence hold the task.
             try:
                 logs.put_nowait(None)
@@ -794,21 +886,29 @@ class AIProviderGateway:
             token.cancel()
 
     def complete_json(self, system: str, user: str) -> tuple[Any, dict[str, str]]:
-        content, trace = self.complete(system, user)
+        policy = _completion_policy.get()
+        with completion_scope(policy.get("stage", "json"), timeout=policy.get("timeout"),
+                              max_tokens=policy.get("max_tokens")):
+            content, trace = self.complete(system, user)
+            try:
+                return self._extract_json(content), trace
+            except ValueError as error:
+                if not policy.get("repair_json", True):
+                    raise
+                repair = f"上次响应无法解析为 JSON（{error}）。重新执行原任务，只返回一个符合要求的 JSON 对象或数组。"
+                repaired, trace = self.complete(system + "\n" + repair, user)
+                return self._extract_json(repaired), trace
+
+    @staticmethod
+    def _extract_json(content: str) -> Any:
         match = JSON_BLOCK_RE.search(content)
         candidate = match.group(1).strip() if match else content.strip()
-        first_object = min(
-            (index for index in (candidate.find("["), candidate.find("{")) if index >= 0),
-            default=0,
-        )
-        candidate = candidate[first_object:]
-        try:
-            return json.loads(candidate), trace
-        except json.JSONDecodeError:
-            end = max(candidate.rfind("]"), candidate.rfind("}"))
-            if end >= 0:
-                return json.loads(candidate[: end + 1]), trace
-            raise RuntimeError("大模型没有返回有效 JSON")
+        if candidate.startswith(("{", "[")):
+            return json.JSONDecoder().raw_decode(candidate)[0]
+        first_object = re.search(r"[{\\[]", candidate)
+        if first_object:
+            return json.JSONDecoder().raw_decode(candidate[first_object.start():])[0]
+        raise json.JSONDecodeError("大模型没有返回有效 JSON", candidate, 0)
 
     @staticmethod
     def _reasoning_content(payload: dict[str, Any]) -> Any:

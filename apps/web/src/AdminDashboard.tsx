@@ -1,3 +1,4 @@
+import { normalizeNumber } from "./numericInput";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   api, ApiError, type AnalyticsStats, type AnalyticsSettings, type AnalyticsStorage,
@@ -425,7 +426,7 @@ function BasePanel({ settings, busy, onSubmit }: {
   return <section className="card admin-card">
     <h2>{t("前期用户使用基数")}</h2>
     <form className="admin-form" onSubmit={(event) => { event.preventDefault(); if (valid) onSubmit(base, reason.trim()); }}>
-      <label>{t("前期用户使用基数")}<input type="number" min="0" max="10000000" step="1" value={value} onChange={(event) => setValue(event.target.value)} required /></label>
+      <label>{t("前期用户使用基数")}<input type="number" min="0" max="10000000" step="1" value={value} onChange={(event) => setValue(normalizeNumber(event.target.value))} required /></label>
       <label>{t("调整原因")}<input value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} required /></label>
       <button className="primary" disabled={!valid || busy}>{t("保存使用基数")}</button>
     </form>
