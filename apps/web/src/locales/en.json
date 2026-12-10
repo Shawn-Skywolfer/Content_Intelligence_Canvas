@@ -520,7 +520,7 @@
   "供应商模型推理输出（实时）": "Provider reasoning output (live)",
   "仅展示本任务所选模型 API 实际返回的 reasoning_content / reasoning 文本，不生成或推测。此处按最近 200 条日志汇总，本次调用及历次执行的完整内容可导出 LOG。": "Shows only reasoning_content / reasoning text actually returned by the selected model’s API. Nothing is inferred or generated here. The latest 200 log entries are displayed; export the log for complete records across all attempts.",
   "供应商尚未返回推理文本；未开启思考或不提供此字段的模型仍可正常生成正文。": "The provider has not returned reasoning text. Models with reasoning disabled, or without this field, can still generate a response normally.",
-  "实时执行 LOG": "Live execution log",
+  "实时执行日志": "Live execution log",
   "实时记录处理阶段、连接线路、HTTP、接收进度及错误。供应商返回的推理文本也会独立记录。此处显示最近 200 条；导出包含全部日志与历次重试记录。": "Tracks processing stages, connection routes, HTTP responses, received data, and errors. Provider reasoning is logged separately. Shows the latest 200 entries; exports include the full log and previous attempts.",
   "次 ·": "attempts ·",
   "错误": "Error",
@@ -605,7 +605,7 @@
   "加工来源": "Source nodes",
   "由": "Created from",
   "联合加工生成": "processed together",
-  "来源节点 ID：": "Source node IDs:",
+  "来源节点 ID": "Source node IDs",
   "额外继承": "Additional context:",
   "个上游节点": "upstream nodes",
   "分组成员": "Group members",
@@ -1109,5 +1109,10 @@
   "Wiki 原文对照": "Wiki source evidence",
   "关闭原文": "Close source evidence",
   "建议改写": "Suggested wording",
-  "任务已重新启动，正在继承已有上下文": "Task resumed with its saved context"
+  "任务已重新启动，正在继承已有上下文": "Task resumed with its saved context",
+  "快捷键与操作说明": "Shortcuts and controls",
+  "选择一个或多个节点": "Select one or more nodes",
+  "使用选中的节点生成新的下游节点。": "Use the selected nodes to generate a downstream node.",
+  "关闭侧边栏": "Close sidebar",
+  "打开导航菜单": "Open navigation menu"
 }

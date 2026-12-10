@@ -405,3 +405,22 @@ describe("历史研究与项目入口", () => {
     expect(listAssets).toHaveBeenNthCalledWith(2, project.id);
   });
 });
+
+it("移动端菜单打开导航抽屉，点击遮罩和 Escape 都能关闭", async () => {
+  vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
+  vi.spyOn(api, "listProjects").mockResolvedValue([]);
+  vi.spyOn(api, "listSources").mockResolvedValue([]);
+  const view = render(<App />);
+  await view.findByLabelText("研究主题");
+  const topbar = within(view.container.querySelector(".mobile-topbar")! as HTMLElement);
+  const toggle = topbar.getByRole("button", { name: "打开导航菜单" });
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(view.getByRole("navigation", { name: "主要导航" }).closest("aside")).toBe(document.activeElement);
+  fireEvent.click(view.container.querySelector(".sidebar-scrim")!);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(toggle);
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(view.container.querySelector(".sidebar-scrim")).toBeNull();
+});

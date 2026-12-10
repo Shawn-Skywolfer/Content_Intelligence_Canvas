@@ -46,7 +46,7 @@ async function viewport(page) {
 }
 
 async function run() {
-  launch(process.env.CIC_E2E_PYTHON || 'python', ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8870'], path.join(root, 'apps/api'), { CIC_DATA_DIR: path.join(temporary, 'data'), CIC_WEB_ORIGIN: webUrl });
+  launch(process.env.CIC_E2E_PYTHON || 'python', ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8870'], path.join(root, 'apps/api'), { DATA_DIR: path.join(temporary, 'data'), CIC_WEB_ORIGIN: webUrl });
   launch(process.execPath, [path.join(root, 'apps/web/node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', '5178', '--strictPort'], path.join(root, 'apps/web'), { VITE_API_BASE: apiUrl });
   await until(() => api('/api/health'), '后端启动');
   await until(async () => (await fetch(webUrl)).ok, '前端启动');
@@ -59,7 +59,7 @@ async function run() {
   canvas.edges = [];
   await api(`/api/projects/${project.id}/canvas`, 'PUT', { ...canvas, base_updated_at: canvas.updated_at });
 
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.CIC_CHROMIUM_EXECUTABLE });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
@@ -96,6 +96,7 @@ async function run() {
   await page.getByRole('button', { name: '工具栏设置' }).click();
   await page.getByRole('button', { name: '横向', exact: true }).click();
   await page.getByRole('button', { name: '工具栏设置' }).click();
+  await page.getByRole('button', { name: '展开任务监测' }).click();
   await page.getByRole('button', { name: '折叠任务监测' }).click();
   assert.equal(await page.getByRole('button', { name: '暂停选中' }).count(), 0);
   assert.ok((await page.locator('.canvas-task-monitor').innerText()).includes('正在生成'));
@@ -150,6 +151,7 @@ async function run() {
   await page.screenshot({ path: path.join(temporary, 'canvas.png') });
   const briefCard = page.locator(`.react-flow__node[data-id="${brief.id}"]`);
   await briefCard.click();
+  await page.getByRole('tab', { name: 'AI 共创', exact: true }).click();
   for (const type of ['insight', 'challenge', 'creative_pattern', 'note']) {
     await page.getByLabel('新节点类型').selectOption(type);
     const web = page.getByLabel('检索网络资料（自动选择：优先 DeepSeek，其次搜索 MCP，并与 Wiki 资料综合）');
@@ -203,7 +205,9 @@ async function run() {
   const count = page.getByLabel('研究发现数量', { exact: true });
   assert.equal(await count.inputValue(), '20');
   assert.equal(await count.getAttribute('max'), '20');
-  await page.getByText(/数量越多，研究耗时越长/).waitFor();
+  await page.locator(".research-form .inline-fields .info-tip-trigger").focus();
+  await page.getByRole("tooltip").filter({ hasText: /数量越多，研究耗时越长/ }).waitFor();
+  await page.keyboard.press("Escape");
   const markdown = '# 内容输出\n\n| 编号 | 证据要点 | 来源页面 |\n| --- | --- | --- |\n| E1 | **800V DC** | `power.md` |\n\n- 核心判断\n  - 适用条件\n\n> 不夸大事实\n\n```python\nprint("OK")\n```';
   await api(`/api/projects/${project.id}/nodes`, 'POST', { type: 'output', title: '正文表格回归', body: markdown, x: 400, y: 60, metadata: { evidence: [{ source_id: source.id, path: 'power.md', title: '原文来源回归', excerpt: '用于定位的短摘录' }] } });
   await page.getByRole('button', { name: '内容白板', exact: true }).click();

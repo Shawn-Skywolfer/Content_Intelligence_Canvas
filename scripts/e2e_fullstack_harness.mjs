@@ -193,7 +193,7 @@ async function serveWeb(t, address) {
   return listen(t, (req, res) => {
     const path = new URL(req.url, address).pathname;
     if (path.startsWith('/api/')) {
-      const upstream = request(address + req.url, { method: req.method, headers: req.headers }, response => {
+      const upstream = request(address + req.url, { method: req.method, headers: req.headers, agent: false }, response => {
         res.writeHead(response.statusCode, response.headers);
         response.pipe(res);
       });
@@ -201,7 +201,7 @@ async function serveWeb(t, address) {
         if (!res.headersSent) send(res, 502, { detail: 'FastAPI unavailable' });
         else res.destroy();
       });
-      res.on('close', () => upstream.destroy());
+      res.on('close', () => { if (!res.writableFinished) upstream.destroy(); });
       return req.pipe(upstream);
     }
     if (path === '/favicon.ico') { res.writeHead(204); return res.end(); }

@@ -1,7 +1,6 @@
 import InfoTip from "./InfoTip";
-import { t, labels, useLocale, getLocale, setLocale, uiMessage, type Locale } from "./i18n";
-import { Component, ErrorInfo, FormEvent, PointerEvent as ReactPointerEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import MarkdownContent from "./MarkdownContent";
+import { t, useLocale, getLocale, setLocale, uiMessage, type Locale } from "./i18n";
+import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import CanvasView from "./CanvasView";
 import AssetView from "./AssetView";
 import SettingsView from "./SettingsView";
@@ -11,7 +10,7 @@ import AdminDashboard from "./AdminDashboard";
 import { boundWikiIds, enabledWikis, WikiBindingFields, wikiLabel } from "./WikiBinding";
 import { installUsageTracker, isAdminHash, syncUsageLocale } from "./usage";
 import {
-  api, CanvasData, CanvasEdge, CanvasNode, ContentAsset,
+  api, CanvasData, ContentAsset,
   Project, ResearchJob, ResearchRun, Source, KnowledgePolicy, SystemPolicy, WikiBinding,
 } from "./api";
 
@@ -22,23 +21,15 @@ const isStudioView = (view: string): view is "compose" | "review" => view === "c
 const studioViewFromHash = (hash: string) => hash.match(/^#\/?(compose|review)(?:[/?].*)?$/)?.[1];
 
 const NAV: Array<{ id: View; label: string; icon: string }> = [
-  { id: "home", label: "项目", icon: "项" },
-  { id: "research", label: "快速研究", icon: "研" },
-  { id: "canvas", label: "内容白板", icon: "板" },
-  { id: "content", label: "内容资产", icon: "产" },
-  { id: "compose", label: "内容撰写", icon: "写" },
-  { id: "review", label: "内容审核", icon: "审" },
-  { id: "settings", label: "设置", icon: "设" },
+  { id: "home", label: "项目", icon: "M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" },
+  { id: "research", label: "快速研究", icon: "M21 21l-5-5m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z" },
+  { id: "canvas", label: "内容白板", icon: "M3 4h18v16H3zM7 8h4v4H7zM14 12h3v4h-3zM11 10h3v2" },
+  { id: "content", label: "内容资产", icon: "M3 4h18v5H3zM5 9v11h14V9M10 13h4" },
+  { id: "compose", label: "内容撰写", icon: "m13 7 4 4M4 20l1-5L16 4a2.8 2.8 0 0 1 4 4L9 19z" },
+  { id: "review", label: "内容审核", icon: "M8 4H5v17h14V4h-3M8 3h8v4H8zM8 13l3 3 5-5" },
+  { id: "settings", label: "设置", icon: "M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4" },
 ];
 
-const NODE_LABELS: Record<string, string> = labels({
-  idea: "想法", brief: "简报", note: "笔记", knowledge: "知识", fact: "事实",
-  signal: "信号", internal_knowledge: "内部知识", insight: "洞察", challenge: "质疑",
-  creative_pattern: "创意模式", content_concept: "内容概念", output: "内容输出", frame: "分组",
-});
-const STATUS_LABELS: Record<string, string> = labels({
-  exploring: "探索中", candidate: "候选", approved: "已批准", locked: "已锁定",
-});
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -71,10 +62,6 @@ class CanvasErrorBoundary extends Component<{ children: ReactNode; onRetry: () =
     if (!this.state.error) return this.props.children;
     return <div className="canvas-recovery"><strong>{t("白板加载失败")}</strong><p>{this.state.error}</p><button className="primary" onClick={async () => { try { await this.props.onRetry(); this.setState({ error: "" }); } catch (error) { this.setState({ error: errorText(error) }); } }}>{t("重新读取白板")}</button></div>;
   }
-}
-
-function MarkdownText({ text }: { text: string }) {
-  return <MarkdownContent>{text}</MarkdownContent>;
 }
 
 export default function App() {
@@ -127,6 +114,9 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     }).catch(() => {});
     return () => { current = false; };
   }, [visible]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerTrigger = useRef<HTMLButtonElement>(null);
+  const drawer = useRef<HTMLElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try { const saved = window.localStorage.getItem("cic.sidebar.collapsed"); return saved === null ? window.innerWidth <= 930 : saved === "true"; }
     catch { return false; }
@@ -180,6 +170,28 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     window.addEventListener("hashchange", showLinkedView);
     return () => window.removeEventListener("hashchange", showLinkedView);
   }, []);
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    requestAnimationFrame(() => drawerTrigger.current?.focus());
+  }, []);
+  useEffect(() => {
+    if (!drawerOpen) return;
+    drawer.current?.focus();
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      closeDrawer();
+    };
+    const onResize = () => {
+      if (window.innerWidth > 768) setDrawerOpen(false);
+    };
+    document.addEventListener("keydown", onEscape, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("keydown", onEscape, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [drawerOpen, closeDrawer]);
   useEffect(() => { try { window.localStorage.setItem("cic.sidebar.collapsed", String(sidebarCollapsed)); } catch { /* 私密窗口仍可折叠 */ } }, [sidebarCollapsed]);
 
   useEffect(() => {
@@ -386,25 +398,36 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
     return <SettingsView sources={sources} setSources={setSources} setStatus={setStatus} policy={knowledgePolicy} />;
   })();
 
-  return <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
-    <aside className="sidebar" id="global-sidebar">
-      <div className="sidebar-tools"><label className="language-switch"><span aria-hidden="true">◎</span><select aria-label="Language / 界面语言" value={locale} onChange={(event) => onLocaleChange(event.target.value as Locale)}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label><button type="button" className="sidebar-toggle" aria-label={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} title={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed((value) => !value)}><span aria-hidden="true">{sidebarCollapsed ? "»" : "«"}</span></button></div>
+  const projectOptions = <>
+    <option value="">{t("尚未选择")}</option>
+    {projects.filter((project) => project.status !== "archived").map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}
+  </>;
+  return <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}${drawerOpen ? " drawer-open" : ""}`}>
+    <header className="mobile-topbar" inert={drawerOpen}>
+      <button type="button" ref={drawerTrigger} className="mobile-menu" aria-label={t("打开导航菜单")} aria-expanded={drawerOpen} aria-controls="global-sidebar" onClick={() => setDrawerOpen(true)}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+      </button>
+      <strong>{t("内容智能工作台")}</strong>
+      <select aria-label={t("当前项目")} value={projectId} onChange={(event) => { void switchProject(event.target.value); }}>{projectOptions}</select>
+    </header>
+    {drawerOpen && <div className="sidebar-scrim" aria-hidden="true" onClick={closeDrawer} />}
+    <aside className="sidebar" id="global-sidebar" ref={drawer} tabIndex={-1}>
+      <div className="sidebar-tools"><label className="language-switch"><select aria-label="Language / 界面语言" value={locale} onChange={(event) => onLocaleChange(event.target.value as Locale)}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label><button type="button" className="mobile-menu sidebar-close" aria-label={t("关闭侧边栏")} onClick={closeDrawer}><span aria-hidden="true">×</span></button><button type="button" className="sidebar-toggle" aria-label={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} title={sidebarCollapsed ? t("展开侧边栏") : t("折叠侧边栏")} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed((value) => !value)}><span aria-hidden="true">{sidebarCollapsed ? "»" : "«"}</span></button></div>
       <div className="brand"><span className="brand-mark">{t("智")}</span><div><strong>{t("内容智能工作台")}</strong></div></div>
-      <nav aria-label={t("主要导航")}>{NAV.filter(({ id }) => (SHOW_STUDIO_WORKBENCHES || !isStudioView(id)) && (id !== "settings" || !systemPolicy?.admin_managed_settings)).map((item) => <button data-usage-action={`nav_${item.id}`} aria-label={t(item.label)} title={sidebarCollapsed ? t(item.label) : undefined} className={view === item.id ? "active" : ""} key={item.id} onClick={() => { if (item.id === "review") setTransferred(undefined); void navigate(item.id); }}>
-        <span aria-hidden="true">{getLocale() === "en" ? ({ home: "P", research: "R", canvas: "C", content: "L", compose: "W", review: "V", settings: "S" }[item.id]) : item.icon}</span><b>{t(item.label)}</b>
+      <nav aria-label={t("主要导航")}>{NAV.filter(({ id }) => (SHOW_STUDIO_WORKBENCHES || !isStudioView(id)) && (id !== "settings" || !systemPolicy?.admin_managed_settings)).map((item) => <button data-usage-action={`nav_${item.id}`} aria-label={t(item.label)} title={t(item.label)} aria-current={view === item.id ? "page" : undefined} className={view === item.id ? "active" : ""} key={item.id} onClick={() => { if (drawerOpen) closeDrawer(); if (item.id === "review") setTransferred(undefined); void navigate(item.id); }}>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.icon} /></svg><b>{t(item.label)}</b>
       </button>)}</nav>
       <div className="sidebar-project">
         <label htmlFor="global-project">{t("当前项目")}</label>
         <select id="global-project" value={projectId} onChange={(event) => { void switchProject(event.target.value); }}>
-          <option value="">{t("尚未选择")}</option>
-          {projects.filter((project) => project.status !== "archived").map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}
+          {projectOptions}
         </select>
       </div>
       <div className="system-status"><i className={status.includes(t("失败")) || status.includes(t("无法")) ? "bad" : ""} />{uiMessage(status)}</div>
       <div className="sidebar-usage-bar" data-usage-ignore="1">
         <span className="sidebar-usage-badge">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 15v-4m5 4V8m5 7V5" /></svg>
-          <span>{t("累计使用 {0}", usageTotal?.toLocaleString(locale) ?? "—")}</span>
+          <span>{t("累计使用 {0}", usageTotal?.toLocaleString(locale) ?? "-")}</span>
         </span>
         <a href="#/admin" className="sidebar-admin-link" data-usage-ignore="1" aria-label={t("使用统计后台")} title={t("使用统计后台")} onClick={(event) => {
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -416,7 +439,7 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
         </a>
       </div>
     </aside>
-    <main className="workspace">{content}</main>
+    <main className={view === "canvas" ? "workspace workspace-canvas" : "workspace"} inert={drawerOpen}>{content}</main>
   </div>;
 }
 
@@ -580,46 +603,4 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
         <div className="research-history-actions"><button className="secondary" disabled={item.status !== "completed" || !item.output_node_ids?.length} onClick={() => onDone(item.output_node_ids)}>{t("查看白板节点")}</button><button className="secondary danger" disabled={item.status === "running"} onClick={() => deleteHistory(item)}>{t("删除记录")}</button></div>
       </article>)}</div> : <div className="empty-state"><strong>{t("还没有历史研究")}</strong><p>{t("完成一次快速研究后，可在这里返回查看生成的白板节点。")}</p></div>}
     </section></>;
-}
-
-function LegacyCanvasView({ project, canvas, selectedIds, setSelectedIds, onChange, onRefresh, setStatus }: {
-  project: Project | null; canvas: CanvasData | null; selectedIds: string[]; setSelectedIds: (ids: string[]) => void;
-  onChange: (canvas: CanvasData) => void; onRefresh: () => Promise<void>; setStatus: (value: string) => void;
-}) {
-  const [zoom, setZoom] = useState(0.82); const [magic, setMagic] = useState(""); const [magicType, setMagicType] = useState("insight"); const [busy, setBusy] = useState(false);
-  const drag = useRef<{ id: string; startX: number; startY: number; x: number; y: number } | null>(null);
-  const selected = canvas?.nodes.filter((node) => selectedIds.includes(node.id)) ?? [];
-  const primary = selected.length === 1 ? selected[0] : null;
-  useEffect(() => {
-    function move(event: PointerEvent) { if (!drag.current || !canvas) return; const item = drag.current; const dx = (event.clientX - item.startX) / zoom; const dy = (event.clientY - item.startY) / zoom; onChange({ ...canvas, nodes: canvas.nodes.map((node) => node.id === item.id ? { ...node, x: item.x + dx, y: item.y + dy } : node) }); }
-    function up() { drag.current = null; }
-    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); return () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-  }, [canvas, onChange, zoom]);
-  if (!project) return <><PageHeader title={t("内容白板")} /><EmptyProject /></>;
-  if (!canvas) return <div className="empty-state">{t("正在加载白板…")}</div>;
-  const activeProject = project;
-  const board = canvas;
-  function startDrag(event: ReactPointerEvent, node: CanvasNode) { if ((event.target as HTMLElement).closest("button,input,textarea,select")) return; event.currentTarget.setPointerCapture(event.pointerId); if (event.ctrlKey || event.metaKey) setSelectedIds(selectedIds.includes(node.id) ? selectedIds.filter((id) => id !== node.id) : [...selectedIds, node.id]); else if (!selectedIds.includes(node.id)) setSelectedIds([node.id]); drag.current = { id: node.id, startX: event.clientX, startY: event.clientY, x: node.x, y: node.y }; }
-  function updateLocal(id: string, values: Partial<CanvasNode>) { onChange({ ...board, nodes: board.nodes.map((node) => node.id === id ? { ...node, ...values } : node) }); }
-  async function addNote() { try { await api.createNode(activeProject.id, { type: "note", title: t("新笔记"), body: t("双击或在右侧检查器中编辑。"), x: 280, y: 180 }); await onRefresh(); } catch (error) { setStatus(errorText(error)); } }
-  function connectSelected() { if (selected.length !== 2) return; const edge: CanvasEdge = { id: `edg_${crypto.randomUUID()}`, source_node_id: selected[0].id, target_node_id: selected[1].id, relation: "context", metadata: {} }; onChange({ ...board, edges: [...board.edges, edge] }); setStatus(t("已创建节点关系，正在自动保存")); }
-  async function createGroup() { if (selected.length < 2) return; const x = Math.min(...selected.map((n) => n.x)) - 40; const y = Math.min(...selected.map((n) => n.y)) - 70; const width = Math.max(...selected.map((n) => n.x + n.width)) - x + 40; const height = Math.max(...selected.map((n) => n.y + n.height)) - y + 40; try { await api.createNode(activeProject.id, { type: "frame", title: t("内容分组"), body: "", x, y, width, height, metadata: { member_ids: selectedIds } }); await onRefresh(); } catch (error) { setStatus(errorText(error)); } }
-  async function runMagic() { if (!magic.trim() || !selectedIds.length) return; setBusy(true); try { const result = await api.magic(activeProject.id, selectedIds, magic, magicType); setStatus(result.message); setMagic(""); await onRefresh(); setSelectedIds(result.nodes.map((node) => node.id)); } catch (error) { setStatus(errorText(error)); } finally { setBusy(false); } }
-  async function concept() { if (!selectedIds.length) return; setBusy(true); try { const result = await api.createConcept(activeProject.id, selectedIds); setStatus(result.message); await onRefresh(); setSelectedIds(result.nodes.map((node) => node.id)); } catch (error) { setStatus(errorText(error)); } finally { setBusy(false); } }
-  async function removeNode() { if (!primary) return; try { await api.deleteNode(activeProject.id, primary.id); setSelectedIds([]); await onRefresh(); setStatus(t("节点已删除")); } catch (error) { setStatus(errorText(error)); } }
-  const byId = new Map(board.nodes.map((node) => [node.id, node]));
-  return <div className="canvas-page"><PageHeader title={activeProject.name} actions={<><button className="secondary" onClick={addNote}>{t("新建笔记")}</button><button className="secondary" disabled={selected.length !== 2} onClick={connectSelected}>{t("连接两项")}</button><button className="secondary" disabled={selected.length < 2} onClick={createGroup}>{t("创建分组")}</button></>} />
-    <div className="canvas-workspace"><section className="board-wrap"><div className="board-toolbar"><button onClick={() => setZoom(Math.max(.45, zoom - .1))}>{t("缩小")}</button><span>{Math.round(zoom * 100)}%</span><button onClick={() => setZoom(Math.min(1.3, zoom + .1))}>{t("放大")}</button><span className="autosave">{t("自动保存已开启")}</span></div><div className="board-scroll" onClick={(e) => { if (e.target === e.currentTarget) setSelectedIds([]); }}><div className="board-size" style={{ width: 2800 * zoom, height: 1900 * zoom }}><div className="board" style={{ transform: `scale(${zoom})` }}>
-      <svg className="edge-layer" width="2800" height="1900"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>{board.edges.map((edge) => { const source = byId.get(edge.source_node_id); const target = byId.get(edge.target_node_id); if (!source || !target) return null; return <line key={edge.id} x1={source.x + source.width} y1={source.y + source.height / 2} x2={target.x} y2={target.y + target.height / 2} markerEnd="url(#arrow)" />; })}</svg>
-      {[...board.nodes].sort((a, b) => Number(b.type === "frame") - Number(a.type === "frame")).map((node) => <article key={node.id} style={{ left: node.x, top: node.y, width: node.width, minHeight: node.height }} onPointerDown={(event) => startDrag(event, node)} className={`canvas-node node-${node.type} ${selectedIds.includes(node.id) ? "selected" : ""} ${node.locked ? "locked" : ""}`}>
-        <div className="node-head"><span>{NODE_LABELS[node.type] ?? node.type}</span>{node.locked && <b>{t("已锁定")}</b>}</div><h3>{node.title}</h3>{node.type !== "frame" && <p>{node.body}</p>}<div className="node-foot"><span>{STATUS_LABELS[node.status] ?? node.status}</span>{(node.metadata.evidence?.length ?? 0) > 0 && <span>{node.metadata.evidence?.length}  {t("条证据")}</span>}</div>
-      </article>)}</div></div></div></section>
-      <aside className="inspector">{primary ? <><div className="inspector-title"><div><small>{NODE_LABELS[primary.type] ?? primary.type}</small><h2>{t("节点检查器")}</h2></div><button className="icon-button danger" onClick={removeNode}>{t("删除")}</button></div>
-        <label>{t("标题")}<input disabled={primary.locked} value={primary.title} onChange={(e) => updateLocal(primary.id, { title: e.target.value })} /></label><label>{t("正文")}<textarea disabled={primary.locked} value={primary.body} onChange={(e) => updateLocal(primary.id, { body: e.target.value })} /></label><label>{t("状态")}<select disabled={primary.locked} value={primary.status} onChange={(e) => updateLocal(primary.id, { status: e.target.value })}><option value="exploring">{t("探索中")}</option><option value="candidate">{t("候选")}</option><option value="approved">{t("已批准")}</option></select></label>
-        <label className="switch-row"><span><strong>{t("锁定节点")}</strong><small>{t("锁定后大模型和自动重跑不能覆盖内容")}</small></span><input type="checkbox" checked={primary.locked} onChange={(e) => updateLocal(primary.id, { locked: e.target.checked, status: e.target.checked ? "locked" : primary.status === "locked" ? "candidate" : primary.status })} /></label>
-        {!!primary.metadata.evidence?.length && <div className="evidence-panel"><h3>{t("证据")}</h3>{primary.metadata.evidence.map((item, index) => <details key={`${item.chunk_id}-${index}`}><summary>{item.title || item.path}</summary><small>{item.path}｜{item.heading?.join(" › ")}</small><p>{item.excerpt}</p>{item.references?.map((url) => <a key={url} href={url} target="_blank" rel="noreferrer">{url}</a>)}</details>)}</div>}
-      </> : <div className="inspector-empty"><strong>{selected.length > 1 ? t("已选择 {0} 个节点", selected.length) : t("选择一个节点")}</strong><p>{selected.length > 1 ? t("可以连接、分组、生成内容概念或用智能加工栏处理。") : t("在白板中选择节点，可编辑、锁定并查看证据。")}</p></div>}</aside>
-    </div>
-    {!!selectedIds.length && <div className="magic-bar"><span>{t("已选择")} {selectedIds.length}  {t("项")}</span><select value={magicType} onChange={(e) => setMagicType(e.target.value)}><option value="insight">{t("生成洞察")}</option><option value="challenge">{t("保存质疑")}</option><option value="creative_pattern">{t("保存创意模式")}</option><option value="note">{t("生成笔记")}</option></select><input value={magic} onChange={(e) => setMagic(e.target.value)} placeholder={t("例如：找出这些信息里的矛盾，并形成一个核心判断")} onKeyDown={(e) => { if (e.key === "Enter") runMagic(); }} /><button className="secondary" disabled={busy} onClick={concept}>{t("形成内容概念")}</button><button className="primary" disabled={busy || !magic.trim()} onClick={runMagic}>{busy ? t("处理中…") : t("用大模型加工")}</button></div>}
-  </div>;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   api, ApiError, type AnalyticsStats, type AnalyticsSettings, type AnalyticsStorage,
   type AnalyticsRecordPage, type AnalyticsRecordFilters,
@@ -135,6 +135,7 @@ function AdminContent({ token, days, revision, passwordOpen, onOpenPassword, onA
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState({ error: "", status: "" });
   const [monthly, setMonthly] = useState(false);
+  const dashboardReads = useRef<Partial<Record<"settings" | "stats" | "records", Promise<unknown>>>>({});
 
   function handleError(error: unknown) {
     if (error instanceof ApiError && error.status === 401) {
@@ -146,25 +147,25 @@ function AdminContent({ token, days, revision, passwordOpen, onOpenPassword, onA
 
   useEffect(() => {
     let active = true;
-    function load<T>(key: string, request: Promise<T>, receive: (data: T) => void) {
-      request.then((value) => {
-        if (!active) return;
-        receive(value);
-        setLoadErrors((current) => ({ ...current, [key]: "" }));
-      }).catch((error) => {
-        if (!active) return;
-        const detail = handleError(error);
-        setLoadErrors((current) => ({ ...current, [key]: detail }));
-      });
-    }
-    load("settings", api.adminSettings(token), setSettings);
-    load("storage", api.adminStorage(token), setStorage);
+    const request = api.adminSettings(token);
+    dashboardReads.current.settings = request;
+    request.then((data) => {
+      if (!active) return;
+      setSettings(data);
+      setLoadErrors((current) => ({ ...current, settings: "" }));
+    }).catch((error) => {
+      if (!active) return;
+      const detail = handleError(error);
+      setLoadErrors((current) => ({ ...current, settings: detail }));
+    });
     return () => { active = false; };
   }, [token, revision, refresh]);
 
   useEffect(() => {
     let active = true;
-    api.adminStats(token, days, 12).then((data) => {
+    const request = api.adminStats(token, days, 12);
+    dashboardReads.current.stats = request;
+    request.then((data) => {
       if (!active) return;
       setStats(data);
       setLoadErrors((current) => ({ ...current, stats: "" }));
@@ -178,7 +179,9 @@ function AdminContent({ token, days, revision, passwordOpen, onOpenPassword, onA
 
   useEffect(() => {
     let active = true;
-    api.adminRecords(token, filters).then((data) => {
+    const request = api.adminRecords(token, filters);
+    dashboardReads.current.records = request;
+    request.then((data) => {
       if (!active) return;
       setRecords(data);
       setLoadErrors((current) => ({ ...current, records: "" }));
@@ -189,6 +192,25 @@ function AdminContent({ token, days, revision, passwordOpen, onOpenPassword, onA
     });
     return () => { active = false; };
   }, [token, filters, revision, refresh]);
+
+  useEffect(() => {
+    let active = true;
+    // Start storage diagnostics after the dashboard's SQLite readers finish.
+    void Promise.allSettled(Object.values(dashboardReads.current)).then(async () => {
+      if (!active) return;
+      try {
+        const data = await api.adminStorage(token);
+        if (!active) return;
+        setStorage(data);
+        setLoadErrors((current) => ({ ...current, storage: "" }));
+      } catch (error) {
+        if (!active) return;
+        const detail = handleError(error);
+        setLoadErrors((current) => ({ ...current, storage: detail }));
+      }
+    });
+    return () => { active = false; };
+  }, [token, revision, refresh]);
 
   async function mutate(operation: () => Promise<void>, status = "") {
     setBusy(true);
@@ -291,28 +313,44 @@ function Trend({ stats, monthly, onChange, days }: {
   const activeLabel = monthly ? "MAU" : "DAU";
   const maximum = Math.max(4, ...series.flatMap((item) => [item.uses, item.active]));
   const step = Math.ceil(maximum / 4);
-  const plotWidth = 826;
+  const hasSeries = series.length > 0;
+  const chart = useRef<SVGSVGElement>(null);
+  const [chartWidth, setChartWidth] = useState(900);
+  useEffect(() => {
+    const element = chart.current;
+    if (!element) return;
+    const measure = () => {
+      if (element.clientWidth) setChartWidth(element.clientWidth);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(element);
+    return () => observer?.disconnect();
+  }, [hasSeries]);
+  const left = Math.max(45, number(4 * step).length * 8 + 12);
+  const right = chartWidth - 24;
+  const plotWidth = Math.max(1, right - left);
   const spacing = plotWidth / Math.max(1, series.length);
-  const x = (index: number) => 65 + (index + 0.5) * spacing;
+  const x = (index: number) => left + (index + 0.5) * spacing;
   const y = (value: number) => 200 - 174 * (value / (4 * step));
-  const labelEvery = Math.max(1, Math.ceil(series.length / 6));
+  const labelEvery = Math.max(1, Math.ceil(series.length / Math.max(1, Math.min(6, Math.floor(plotWidth / 68)))));
   const title = monthly ? t("月度趋势（使用量 & MAU）") : t("每日趋势（使用量 & DAU）");
   return <section className="card admin-card">
     <div className="admin-section-heading">
       <div><h2>{t("使用趋势")}</h2><p>{monthly ? t("近 12 个月") : t("近 {0} 天", days)}</p></div>
-      <div className="admin-segment">
+      <div className="segmented-control">
         <button aria-pressed={!monthly} onClick={() => onChange(false)}>{t("每日趋势")}</button>
         <button aria-pressed={monthly} onClick={() => onChange(true)}>{t("月度趋势")}</button>
       </div>
     </div>
-    {series.length > 0 ? <>
+    {hasSeries ? <>
       <div className="admin-chart-legend">
         <span><i />{t("使用量")}</span><span><i />{activeLabel}</span>
       </div>
-      <svg className="admin-chart" viewBox="0 0 900 235" role="img" aria-label={title}>
+      <svg ref={chart} className="admin-chart" viewBox={"0 0 " + chartWidth + " 235"} role="img" aria-label={title}>
         {[0, 1, 2, 3, 4].map((tick) => <g key={tick}>
-          <line x1="62" x2="891" y1={y(tick * step)} y2={y(tick * step)} className="admin-chart-grid" />
-          <text x="54" y={y(tick * step) + 4} textAnchor="end">{number(tick * step)}</text>
+          <line x1={left} x2={right} y1={y(tick * step)} y2={y(tick * step)} className="admin-chart-grid" />
+          <text x={left - 8} y={y(tick * step) + 4} textAnchor="end">{number(tick * step)}</text>
         </g>)}
         {series.map((point, index) => {
           const barWidth = Math.min(42, spacing * 0.65);
@@ -429,7 +467,7 @@ function StoragePanel({ storage, busy, onDownload, onImport }: {
       <dt>{t("数据库路径")}</dt><dd>{storage.database_path}</dd>
       <dt>{t("WAL 模式")}</dt><dd>{storage.wal_mode.toUpperCase()}</dd>
       <dt>{t("数据库大小")}</dt><dd>{t("{0} 字节", number(storage.file_size_bytes))}</dd>
-      <dt>{t("建库时间")}</dt><dd>{storage.db_created_at ? localTime(storage.db_created_at) : "—"}</dd>
+      <dt>{t("建库时间")}</dt><dd>{storage.db_created_at ? localTime(storage.db_created_at) : "-"}</dd>
     </dl>}
     <div className="admin-exports">
       <button className="secondary" disabled={busy} onClick={() => onDownload("csv")}>{t("导出 CSV")}</button>
@@ -472,10 +510,10 @@ function RecordsTable({ records, filters, onChange, stats }: {
         <thead><tr>{["统计日期", "上报时间", "触发方式", "功能动作", "视图", "界面语言", "终端来源", "访客 ID"].map((column) => <th scope="col" key={column}>{t(column)}</th>)}</tr></thead>
         <tbody>{current && records?.items.map((item) => <tr key={item.event_id}>
           <td>{item.bucket_date}</td><td>{localTime(item.created_at)}</td><td>{t(triggers[item.trigger_kind] ?? item.trigger_kind)}</td>
-          <td>{item.trigger_action ? t(actions[item.trigger_action] ?? item.trigger_action) : "—"}</td>
-          <td>{item.view_name ? t(viewLabels[item.view_name] ?? item.view_name) : "—"}</td>
-          <td>{item.locale ? t(languages[item.locale as keyof typeof languages] ?? item.locale) : "—"}</td>
-          <td>{item.client_type ? t(clients[item.client_type] ?? item.client_type) : "—"}</td>
+          <td>{item.trigger_action ? t(actions[item.trigger_action] ?? item.trigger_action) : "-"}</td>
+          <td>{item.view_name ? t(viewLabels[item.view_name] ?? item.view_name) : "-"}</td>
+          <td>{item.locale ? t(languages[item.locale as keyof typeof languages] ?? item.locale) : "-"}</td>
+          <td>{item.client_type ? t(clients[item.client_type] ?? item.client_type) : "-"}</td>
           <td><code title={item.visitor_id}>{item.visitor_id.slice(0, 8)}</code></td>
         </tr>)}
         {current && !records?.items.length && <tr><td colSpan={8}>{t("暂无访问记录")}</td></tr>}
