@@ -69,8 +69,16 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
                 assert not (root / "persistent/usage_analytics.db").exists()
             assert request("/api/projects", authenticated=False)[0] == 401
             assert request(prefix + "/api/projects", authenticated=False)[0] == 401
-            assert request("/api/projects")[0] == 200
-            assert request(prefix + "/api/projects")[0] == 200
+            assert request("/api/projects")[0] == 401
+            assert request(prefix + "/api/projects")[0] == 401
+            if not attempt:
+                status, data, _ = request(prefix + "/api/auth/employee/login", "POST", {"employee_id": "10000001"})
+                assert status == 200
+                employee_headers = {"X-Employee-Token": json.loads(data)["token"]}
+            status, data, _ = request(prefix + "/api/auth/employee/me", headers=employee_headers)
+            assert status == 200 and json.loads(data) == {"employee_id": "10000001"}
+            assert request("/api/projects", headers=employee_headers)[0] == 200
+            assert request(prefix + "/api/projects", headers=employee_headers)[0] == 200
             assert request("/api/health/", authenticated=False)[0] == 200
             assert request(prefix + "/api/missing")[0] == 404
             assert "error" in json.loads(request(prefix + "/api/missing")[1])
@@ -96,19 +104,22 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
                 assert "content-disposition" in response_headers.get("access-control-expose-headers", "").lower()
                 status, data, _ = request(prefix + "/api/analytics/admin/export/backup.json", headers=analytics_headers)
                 assert status == 200 and json.loads(data)["events"][0]["event_id"] == "cloud-acceptance-event"
-                status, data, _ = request(prefix + "/api/projects", "POST", {"name": "解包验收", "idea": "前缀与持久化", "brief": ""})
+                status, data, _ = request(prefix + "/api/projects", "POST",
+                                          {"name": "解包验收", "idea": "前缀与持久化", "brief": ""},
+                                          headers=employee_headers)
                 assert status == 200
                 project = json.loads(data)
                 assert project["created_at"].endswith("Z")
-                status, data, _ = request(prefix + f"/api/projects/{project['id']}/canvas")
+                status, data, _ = request(prefix + f"/api/projects/{project['id']}/canvas", headers=employee_headers)
                 assert status == 200 and json.loads(data)["nodes"]
                 wiki = io.BytesIO()
                 with zipfile.ZipFile(wiki, "w") as archive:
                     archive.writestr("wiki/entry.md", "# 原始材料\n\n这是部署测试的知识词条。")
-                assert request(prefix + "/api/knowledge-sources/upload-zip", "POST", wiki.getvalue(), content_type="application/zip")[0] == 200
+                assert request(prefix + "/api/knowledge-sources/upload-zip", "POST", wiki.getvalue(),
+                               content_type="application/zip", headers=employee_headers)[0] == 200
             else:
-                assert json.loads(request(prefix + "/api/projects")[1])[0]["id"] == project["id"]
-                assert json.loads(request(prefix + "/api/knowledge-sources")[1])
+                assert json.loads(request(prefix + "/api/projects", headers=employee_headers)[1])[0]["id"] == project["id"]
+                assert json.loads(request(prefix + "/api/knowledge-sources", headers=employee_headers)[1])
                 status, data, response_headers = request(prefix + "/api/usage/summary")
                 summary = json.loads(data)
                 assert status == 200 and summary["counted_uses"] == 1 and summary["total_uses"] == 1
@@ -130,7 +141,8 @@ with tempfile.TemporaryDirectory(prefix="cloud-acceptance-") as directory:
         process.terminate(); process.wait(timeout=15); process = None
         print(json.dumps({"package": package.name, "bytes": package.stat().st_size, "python": sys.version.split()[0],
                           "prefix_health": "通过", "dual_prefix": "通过", "strict_prefix": "通过", "authentication": "通过",
-                          "project_canvas": "通过", "wiki_zip": "通过", "usage_analytics": "通过", "security_headers": "通过",
+                          "employee_authentication": "通过", "project_canvas": "通过", "wiki_zip": "通过",
+                          "usage_analytics": "通过", "security_headers": "通过",
                           "restart_persistence": "通过", "relative_assets": "通过", "no_base_tag": "通过"}, ensure_ascii=False))
     except Exception:
         log.flush(); print((root / "acceptance.log").read_text(encoding="utf-8"), file=sys.stderr)
