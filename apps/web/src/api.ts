@@ -21,6 +21,7 @@ const API_BASE = resolveApiBase();
 export const apiUrl = (path: string) => `${API_BASE}/${path.replace(/^\//, "")}`;
 
 export type Source = {
+  read_only?: boolean;
   id: string; name: string; connector_type: string; root_path: string; enabled: boolean;
   parse_status?: "pending" | "parsing" | "ready" | "failed";
   parse_error?: string; article_count?: number; ai_summary?: string; ai_domains?: string[];
@@ -122,10 +123,13 @@ export type KnowledgeSearchJob = {
   error: string | null;
   result: SearchResult | null;
 };
-export type ResearchJob = {
-  job_id: string; project_id: string; status: "running" | "completed" | "failed" | "paused";
+export type WaitState = {
+  awaiting_wait?: boolean; wait_deadline_at?: number | null; wait_seconds?: number; partial_output?: string;
+};
+export type ResearchJob = WaitState & {
+  job_id: string; project_id: string; status: "running" | "completed" | "failed" | "paused" | "cancelled";
   progress: number; phase: string; detail: string; error?: string;
-  wait_seconds?: number; failover_notice?: string; provider?: { id?: string; name?: string };
+  failover_notice?: string; provider?: { id?: string; name?: string; model_name?: string };
   result?: { nodes: CanvasNode[]; run_id: string; used_llm: boolean; message: string };
 };
 export type ResearchRun = {
@@ -140,7 +144,7 @@ export type ContentJob = {
   progress: number; phase: string; detail: string; error?: string;
   result?: { asset: ContentAsset | null; node: CanvasNode; run_id: string; used_llm: boolean; message: string };
 };
-export type MagicJob = {
+export type MagicJob = WaitState & {
   job_id: string; project_id: string; node_ids: string[]; status: "running" | "completed" | "failed" | "cancelled" | "paused";
   progress: number; phase: string; detail: string; error?: string | null; created_at: string;
   updated_at?: string; attempt?: number; request?: Record<string, unknown>;
@@ -201,10 +205,14 @@ export class ApiError extends Error {
   }
 }
 
+export const employeeTokenKey = "cic.employee_token";
+export const employeeIdKey = "cic.employee_id";
+
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
+  const employeeToken = globalThis.localStorage?.getItem(employeeTokenKey);
   const response = await fetch(apiUrl(path), {
     ...init,
-    headers: { "Accept-Language": getLocale(), "Content-Type": "application/json", ...init?.headers },
+    headers: { "Accept-Language": getLocale(), "Content-Type": "application/json", ...(employeeToken && { "X-Employee-Token": employeeToken }), ...init?.headers },
   });
   if (!response.ok) {
     const raw = await response.text();
@@ -241,7 +249,11 @@ export function formatApiError(value: unknown): string {
   return String(value ?? t("请求失败"));
 }
 
-export const downloadUrl = apiUrl;
+export function downloadUrl(path: string): string {
+  const url = apiUrl(path);
+  const token = globalThis.localStorage?.getItem(employeeTokenKey);
+  return token ? `${url}${url.includes("?") ? "&" : "?"}employee_token=${encodeURIComponent(token)}` : url;
+}
 
 const ADMIN_API = "/api/analytics/admin";
 const adminHeaders = (token: string) => ({ "X-Admin-Token": token });
@@ -310,6 +322,11 @@ export function settingsApi(token?: string) {
 }
 
 export const api = {
+  employeeLogin: (employeeId: string) => request<{ employee_id: string; token: string }>("/api/auth/employee/login", {
+    method: "POST", body: JSON.stringify({ employee_id: employeeId }),
+  }),
+  employeeMe: () => request<{ employee_id: string }>("/api/auth/employee/me"),
+  employeeLogout: () => request<{ ok: boolean }>("/api/auth/employee/logout", { method: "POST" }),
   ...settingsApi(),
   health: () => request<{ status: string; phase: string }>("/api/health"),
   systemPolicy: () => request<SystemPolicy>("/api/system/policy"),
@@ -425,6 +442,10 @@ export const api = {
     }),
   researchJob: (jobId: string) => request<ResearchJob>(`/api/research/jobs/${jobId}`),
   pauseResearchJob: (id: string) => request<ResearchJob>(`/api/research/jobs/${id}/pause`, { method: "POST" }),
+  continueResearchWait: (jobId: string, extend_seconds: number) => request<ResearchJob>(`/api/research/jobs/${jobId}/continue-wait`, {
+    method: "POST", body: JSON.stringify({ extend_seconds }),
+  }),
+  cancelResearchJob: (jobId: string) => request<ResearchJob>(`/api/research/jobs/${jobId}/cancel`, { method: "POST" }),
   resumeResearchJob: (id: string, provider_id: string) => request<ResearchJob>(
     `/api/research/jobs/${id}/resume`, { method: "POST", body: JSON.stringify({ provider_id }) },
   ),
@@ -443,6 +464,9 @@ export const api = {
   deleteMagicJob: (jobId: string) => request<void>(`/api/magic/jobs/${jobId}`, { method: "DELETE" }),
   cancelMagicJob: (jobId: string) => request<MagicJob>(`/api/magic/jobs/${jobId}/cancel`, { method: "POST" }),
   pauseMagicJob: (jobId: string) => request<MagicJob>(`/api/magic/jobs/${jobId}/pause`, { method: "POST" }),
+  continueMagicWait: (jobId: string, extend_seconds: number) => request<MagicJob>(`/api/magic/jobs/${jobId}/continue-wait`, {
+    method: "POST", body: JSON.stringify({ extend_seconds }),
+  }),
   resumeMagicJob: (jobId: string, values?: Record<string, unknown>) => request<MagicJob>(`/api/magic/jobs/${jobId}/resume`, { method: "POST", ...(values ? { body: JSON.stringify(values) } : {}) }),
   generateIntoNode: (projectId: string, nodeId: string, instruction: string, useLlm = true) =>
     request<{ nodes: CanvasNode[]; run_id: string; used_llm: boolean; message: string }>(`/api/projects/${projectId}/nodes/${nodeId}/generate`, {

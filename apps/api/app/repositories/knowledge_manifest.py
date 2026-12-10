@@ -61,6 +61,7 @@ class KnowledgeManifestRepository:
             db.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(knowledge_sources)")}
             for name, definition in {
+                "owner_id": "TEXT",
                 "parse_status": "TEXT NOT NULL DEFAULT 'pending'",
                 "parse_error": "TEXT NOT NULL DEFAULT ''",
                 "article_count": "INTEGER NOT NULL DEFAULT 0",
@@ -72,6 +73,8 @@ class KnowledgeManifestRepository:
                 if name not in columns:
                     db.execute(f"ALTER TABLE knowledge_sources ADD COLUMN {name} {definition}")
 
+            db.execute("CREATE INDEX IF NOT EXISTS ix_knowledge_sources_owner ON knowledge_sources(owner_id)")
+
     @staticmethod
     def _source(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
@@ -79,17 +82,17 @@ class KnowledgeManifestRepository:
         item["ai_domains"] = json.loads(item.pop("ai_domains_json"))
         return item
 
-    def upsert_source(self, source_id: str, name: str, root_path: str) -> None:
+    def upsert_source(self, source_id: str, name: str, root_path: str, *, owner_id: str | None = None) -> None:
         now = datetime.utcnow().isoformat()
         with self._connect() as db:
             db.execute(
                 """
-                INSERT INTO knowledge_sources(id, name, connector_type, root_path, created_at, updated_at)
-                VALUES (?, ?, 'local_vault', ?, ?, ?)
+                INSERT INTO knowledge_sources(id, name, connector_type, root_path, created_at, updated_at, owner_id)
+                VALUES (?, ?, 'local_vault', ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   name=excluded.name, root_path=excluded.root_path, updated_at=excluded.updated_at
                 """,
-                (source_id, name, root_path, now, now),
+                (source_id, name, root_path, now, now, owner_id),
             )
 
     def get_source(self, source_id: str) -> dict[str, Any] | None:

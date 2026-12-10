@@ -1,6 +1,6 @@
 import { beforeEach as resetTestLanguage } from "vitest";
 import { setLocale as setTestLocale } from "./i18n";
-resetTestLanguage(() => setTestLocale("zh-CN"));
+resetTestLanguage(() => { setTestLocale("zh-CN"); localStorage.setItem("cic.employee_id", "10000001"); localStorage.setItem("cic.employee_token", "employee-fixture"); });
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";

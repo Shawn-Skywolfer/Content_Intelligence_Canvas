@@ -10,9 +10,9 @@ import uuid
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Response, Query, Header
+from fastapi import Depends, APIRouter, HTTPException, Response, Query, Header
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from app.services.ai.task_logs import managed_task_log, safe_log
 from app.services.ai.context_budget import context_window
 
@@ -40,12 +40,14 @@ from app.schemas.workspace import (
     WorkflowResponse,
 )
 from app.services.content_formats import list_content_formats
-from app.services.ai.cancellation import CancellationToken, cancellation_scope
+from app.services.ai.cancellation import CancellationToken, ModelWait, cancellation_scope
 from app.services.ai.gateway import provider_scope, provider_task_scope
 from app.services.ai.provider_health import MODEL_WAIT_STAGES, friendly_model_error, provider_name
 
 
-router = APIRouter(prefix="/api", tags=["workspace"])
+from app.services.employee_auth import current_employee, employee_scope, require_owned, require_visible_sources
+
+router = APIRouter(prefix="/api", tags=["workspace"], dependencies=[Depends(employee_scope)])
 _research_jobs: dict[str, dict[str, Any]] = {}
 _research_inputs: dict[str, tuple[QuickResearchRequest, CancellationToken]] = {}
 _research_lock = threading.Lock()
@@ -100,7 +102,8 @@ def _run_research_job(job_id: str, project_id: str, request: QuickResearchReques
             result={"nodes": nodes, "run_id": run_id, "used_llm": used_llm, "message": message},
         )
         with _research_lock:
-            _research_inputs.pop(job_id, None)
+            if _research_inputs.get(job_id, (None, None))[1] is token:
+                _research_inputs.pop(job_id, None)
     except Exception as exc:
         message = friendly_model_error(exc, fallback=str(exc) if isinstance(exc, (ValueError, PermissionError)) else "研究未完成，可换用其他模型继续。")
         _set_research_job(
@@ -149,23 +152,21 @@ def _run_content_job(job_id: str, project_id: str, request: ContentGenerateReque
 
 
 def _project(project_id: str) -> dict[str, Any]:
-    project = get_container().workspace.get_project(project_id)
-    if not project:
-        raise HTTPException(404, "项目不存在")
-    return project
+    return require_owned(get_container().workspace.get_project(project_id), "项目不存在")
 
 
 @router.get("/projects", response_model=list[ProjectResponse])
 def list_projects() -> list[dict[str, Any]]:
-    return get_container().workspace.list_projects()
+    return get_container().workspace.list_projects(current_employee())
 
 
 @router.post("/projects", response_model=ProjectResponse)
 def create_project(request: ProjectCreateRequest, accept_language: str = Header(default="zh-CN")) -> dict[str, Any]:
+    require_visible_sources([request.default_source_id, *request.source_ids])
     name = request.name.strip() or request.idea.strip()[:36]
     return get_container().workspace.create_project(
         name, request.idea.strip(), request.brief.strip(), language=accept_language,
-        default_source_id=request.default_source_id, source_ids=request.source_ids,
+        default_source_id=request.default_source_id, source_ids=request.source_ids, owner_id=current_employee(),
     )
 
 
@@ -177,6 +178,7 @@ def get_project(project_id: str) -> dict[str, Any]:
 @router.patch("/projects/{project_id}", response_model=ProjectResponse)
 def update_project(project_id: str, request: ProjectUpdateRequest) -> dict[str, Any]:
     _project(project_id)
+    require_visible_sources([request.default_source_id, *(request.source_ids or [])])
     values = request.model_dump(exclude_none=True)
     if "default_source_id" in request.model_fields_set:
         values["default_source_id"] = request.default_source_id
@@ -188,6 +190,7 @@ def update_project(project_id: str, request: ProjectUpdateRequest) -> dict[str, 
 
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: str) -> Response:
+    _project(project_id)
     if not get_container().workspace.delete_project(project_id):
         raise HTTPException(404, "项目不存在")
     return Response(status_code=204)
@@ -202,8 +205,13 @@ def get_canvas(project_id: str) -> dict[str, Any]:
 @router.put("/projects/{project_id}/canvas", response_model=CanvasResponse)
 def save_canvas(project_id: str, request: CanvasSaveRequest) -> dict[str, Any]:
     _project(project_id)
+    workspace = get_container().workspace
+    for node in request.nodes:
+        for node_id in (node.id, node.parent_id):
+            if node_id and (stored := workspace.get_node(node_id)) and stored["project_id"] != project_id:
+                raise HTTPException(404, "节点不存在")
     try:
-        return get_container().workspace.replace_canvas(
+        return workspace.replace_canvas(
             project_id,
             [node.model_dump(exclude_none=True) for node in request.nodes],
             [edge.model_dump(exclude_none=True) for edge in request.edges],
@@ -217,14 +225,24 @@ def save_canvas(project_id: str, request: CanvasSaveRequest) -> dict[str, Any]:
 @router.post("/projects/{project_id}/nodes", response_model=CanvasNode)
 def create_node(project_id: str, request: NodeCreateRequest) -> dict[str, Any]:
     _project(project_id)
-    return get_container().workspace.create_node(project_id, request.model_dump(exclude_none=True))
+    workspace = get_container().workspace
+    if request.id and (existing := workspace.get_node(request.id)):
+        if existing["project_id"] != project_id:
+            raise HTTPException(404, "节点不存在")
+        raise HTTPException(409, "节点编号已存在")
+    if request.parent_id and (not (parent := workspace.get_node(request.parent_id)) or parent["project_id"] != project_id):
+        raise HTTPException(404, "节点不存在")
+    return workspace.create_node(project_id, request.model_dump(exclude_none=True))
 
 
 @router.patch("/projects/{project_id}/nodes/{node_id}", response_model=CanvasNode)
 def update_node(project_id: str, node_id: str, request: NodeUpdateRequest) -> dict[str, Any]:
     _project(project_id)
+    workspace = get_container().workspace
+    if request.parent_id and (not (parent := workspace.get_node(request.parent_id)) or parent["project_id"] != project_id):
+        raise HTTPException(404, "节点不存在")
     try:
-        node = get_container().workspace.update_node(
+        node = workspace.update_node(
             project_id, node_id, request.model_dump(exclude_none=True)
         )
     except ValueError as exc:
@@ -312,6 +330,7 @@ def delete_node(project_id: str, node_id: str) -> Response:
 @router.post("/projects/{project_id}/research/quick", response_model=WorkflowResponse)
 def quick_research(project_id: str, request: QuickResearchRequest) -> WorkflowResponse:
     _project(project_id)
+    require_visible_sources([request.source_id])
     try:
         with provider_scope(_select_provider(request.provider_id)):
             nodes, run_id, used_llm, message = get_container().workflow.quick_research(
@@ -325,13 +344,14 @@ def quick_research(project_id: str, request: QuickResearchRequest) -> WorkflowRe
 @router.post("/projects/{project_id}/research/quick/start")
 def start_quick_research(project_id: str, request: QuickResearchRequest) -> dict[str, Any]:
     project = _project(project_id)
+    require_visible_sources([request.source_id])
     try:
         source_id = get_container().workflow.resolve_research_source(project, request.source_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     request = request.model_copy(update={"source_id": source_id})
     provider = _select_provider(request.provider_id)
-    token = CancellationToken()
+    token = _wait_token(provider)
     job_id = f"job_{uuid.uuid4().hex}"
     with _research_lock:
         _research_jobs[job_id] = {
@@ -361,15 +381,20 @@ class ResumeResearchRequest(BaseModel):
 
 @router.post("/research/jobs/{job_id}/resume")
 def resume_research_job(job_id: str, choice: ResumeResearchRequest | None = None) -> dict[str, Any]:
+    return _resume_research_job(job_id, choice)
+
+
+def _resume_research_job(job_id: str, choice: ResumeResearchRequest | None, extend_seconds: int | None = None) -> dict[str, Any]:
     provider = _select_provider(choice.provider_id if choice else None)
     with _research_lock:
         job = _research_jobs.get(job_id)
         if not job:
             raise HTTPException(404, "研究任务不存在")
+        _project(job["project_id"])
         if job["status"] not in {"failed", "paused"}:
             raise HTTPException(409, "只有失败或暂停的研究任务可以继续")
         request, old_token = _research_inputs[job_id]
-        token = CancellationToken()
+        token = _wait_token(provider, extend_seconds)
         token.context_snapshot = dict(old_token.context_snapshot)
         _research_inputs[job_id] = (request, token)
         job.update(status="running", error=None, phase="继续研究", detail="正在继承已保存的上下文",
@@ -386,7 +411,8 @@ def pause_research_job(job_id: str) -> dict[str, Any]:
         job = _research_jobs.get(job_id)
         if not job:
             raise HTTPException(404, "研究任务不存在")
-        if job["status"] != "running" or job["progress"] >= 72:
+        _project(job["project_id"])
+        if job["status"] != "running" or (job["progress"] >= 72 and not _research_inputs[job_id][1].wait_state()["awaiting_wait"]):
             raise HTTPException(409, "只能在研究生成阶段暂停")
         _research_inputs[job_id][1].cancel()
         job.update(status="paused", phase="研究已暂停", detail="可继承已保存的知识库上下文继续。")
@@ -399,6 +425,40 @@ def get_research_job(job_id: str) -> dict[str, Any]:
         job = _research_jobs.get(job_id)
         if not job:
             raise HTTPException(404, "研究任务不存在或应用已重启")
+        _project(job["project_id"])
+        current = _research_inputs.get(job_id)
+        return dict(job) | (current[1].wait_state() if current and job["status"] == "running" else {})
+
+
+class ContinueWaitRequest(BaseModel):
+    extend_seconds: int = Field(default=300, ge=0, le=2147483647)
+
+
+@router.post("/research/jobs/{job_id}/continue-wait")
+def continue_research_wait(job_id: str, request: ContinueWaitRequest) -> dict[str, Any]:
+    job = get_research_job(job_id)
+    if job["status"] in {"failed", "paused"}:
+        return _resume_research_job(job_id, ResumeResearchRequest(provider_id=job.get("provider", {}).get("id")), request.extend_seconds)
+    with _research_lock:
+        current = _research_inputs.get(job_id)
+        if current and _research_jobs[job_id]["status"] == "running":
+            current[1].continue_wait(request.extend_seconds)
+    return get_research_job(job_id)
+
+
+@router.post("/research/jobs/{job_id}/cancel")
+def cancel_research_job(job_id: str) -> dict[str, Any]:
+    with _research_lock:
+        job = _research_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "研究任务不存在")
+        _project(job["project_id"])
+        if job["status"] not in {"running", "failed", "paused"}:
+            raise HTTPException(409, "当前任务状态不支持取消")
+        current = _research_inputs.pop(job_id, None)
+        if current:
+            current[1].cancel()
+        job.update(status="cancelled", phase="已取消", detail="研究任务已取消")
         return dict(job)
 
 
@@ -425,27 +485,43 @@ MAGIC_TOTAL_SECONDS = 3600
 MAGIC_WATCH_INTERVAL = 5
 
 
+def _wait_token(provider: dict[str, Any] | None, extend_seconds: int | None = None) -> CancellationToken:
+    token = CancellationToken()
+    token.allow_continue_wait = True
+    extra = (provider or {}).get("extra") or {}
+    token.unlimited_wait = extra.get("unlimited_timeout") is True or extend_seconds == 0
+    token.minimum_wait_seconds = extend_seconds or 0
+    try:
+        token.wait_grace_seconds = max(300, int(extra.get("wait_grace_seconds") or 300))
+    except (TypeError, ValueError):
+        pass
+    return token
+
+
 def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
                    token: CancellationToken, provider: dict[str, Any] | None, attempt: int) -> None:
     workspace = get_container().workspace
     node: dict[str, Any] | None = None
     started = time.monotonic()
     finished = threading.Event()
-    activity = {"at": started}
+    timeout = max(MAGIC_IDLE_SECONDS, (provider or {}).get("timeout_seconds", 0), token.minimum_wait_seconds)
+    total = max(MAGIC_TOTAL_SECONDS, timeout * 3, request.duration_seconds * 3)
+    activity = {"at": started, "timeout": timeout}
+    waiting = ModelWait(token)
     worker_id = threading.get_ident()
     def watch() -> None:
         while not finished.wait(MAGIC_WATCH_INTERVAL):
             if token.event.is_set():
                 return
             now = time.monotonic()
-            if now - activity["at"] < MAGIC_IDLE_SECONDS and now - started < MAGIC_TOTAL_SECONDS:
+            if not waiting.expired(min(activity["at"] + activity["timeout"], started + max(total, activity["timeout"] * 3))):
                 continue
             import sys
             import traceback
             frame = sys._current_frames().get(worker_id)
             stack = traceback.extract_stack(frame)[-8:] if frame else []
             location = " > ".join(f"{entry.filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{entry.lineno}({entry.name})" for entry in stack)
-            reason = f"任务连续 {int(now - activity['at'])} 秒没有阶段或模型活动" if now - activity["at"] >= MAGIC_IDLE_SECONDS else "任务超过 60 分钟总时限"
+            reason = f"任务连续 {int(now - activity['at'])} 秒没有阶段或模型活动" if now - activity["at"] >= activity["timeout"] else f"任务超过 {int(now - started)} 秒总时限"
             message = reason + "，已停止等待。可在任务详情查看日志并重试。线程诊断：" + location
             with _magic_lock:
                 current = workspace.get_magic_job(job_id, include_snapshot=False)
@@ -462,6 +538,7 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
     threading.Thread(target=watch, name=f"task-watch-{job_id[-8:]}", daemon=True).start()
     def switched(replacement, message):
         token.check()
+        activity["timeout"] = max(MAGIC_IDLE_SECONDS, replacement.get("timeout_seconds", 0))
         workspace.update_magic_job(job_id, expected_attempt=attempt, provider=_provider_summary(replacement),
                                    detail=message, metrics={"stage": "provider_failover"}, level="warning")
 
@@ -529,6 +606,7 @@ def _run_magic_job(job_id: str, project_id: str, request: MagicRequest,
                                    result={"completed_draft": token.completed_draft, "draft_status": "简报核对未完成，不能视为定稿", "partial_body": token.partial_output, "incomplete": True, **({"failure": safe_log(exc.as_dict())} if isinstance(exc, WebToolError) else {})})
     finally:
         finished.set()
+        waiting.close()
         with _magic_lock:
             if _magic_tokens.get(job_id) is token:
                 _magic_tokens.pop(job_id, None)
@@ -543,8 +621,9 @@ def _provider_summary(provider: dict[str, Any] | None) -> dict[str, Any]:
     } if provider else {}
 
 
-def _launch_magic_job(job: dict[str, Any], request: MagicRequest, provider: dict[str, Any] | None) -> None:
-    token = CancellationToken()
+def _launch_magic_job(job: dict[str, Any], request: MagicRequest, provider: dict[str, Any] | None,
+                      extend_seconds: int | None = None) -> None:
+    token = _wait_token(provider, extend_seconds)
     token.context_snapshot = job.get("context_snapshot") or {}
     with _magic_lock:
         current = get_container().workspace.get_magic_job(job["job_id"], include_snapshot=False)
@@ -594,6 +673,9 @@ def _public_magic_job(job: dict[str, Any]) -> dict[str, Any]:
     public = {key: value for key, value in job.items() if key != "context_snapshot"} | {
         "provider": provider,
     }
+    if job["status"] == "running" and (token := _magic_tokens.get(job["job_id"])):
+        public.update(token.wait_state())
+        public["partial_output"] = token.partial_output
     if settings_are_managed(get_container()):
         provider.pop("network_mode", None)
         for field in ("detail", "error", "events"):
@@ -609,6 +691,7 @@ def get_magic_job(job_id: str) -> dict[str, Any]:
     job = get_container().workspace.get_magic_job(job_id, include_snapshot=False)
     if not job:
         raise HTTPException(404, "任务不存在")
+    _project(job["project_id"])
     return _public_magic_job(job)
 
 
@@ -619,6 +702,7 @@ def delete_magic_job(job_id: str) -> Response:
         job = workspace.get_magic_job(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
+        _project(job["project_id"])
         if not workspace.delete_magic_job(job_id):
             raise HTTPException(409, "运行中的任务不能删除，请先暂停或取消任务")
     # Output nodes/assets are independent and are deliberately retained.
@@ -631,6 +715,7 @@ def export_magic_logs(job_id: str, format: str = Query(default="txt", pattern="^
     job = workspace.get_magic_job(job_id, include_snapshot=False)
     if not job:
         raise HTTPException(404, "任务不存在")
+    _project(job["project_id"])
     from app.cloud_deployment import utc_output
     redactor = managed_task_log if settings_are_managed(get_container()) else safe_log
     events = utc_output(redactor(workspace.magic_job_logs(job_id)))
@@ -653,6 +738,18 @@ def export_magic_logs(job_id: str, format: str = Query(default="txt", pattern="^
                              headers={"Content-Disposition": f'attachment; filename="{job_id}-log.{format}"'})
 
 
+@router.post("/magic/jobs/{job_id}/continue-wait")
+def continue_magic_wait(job_id: str, request: ContinueWaitRequest) -> dict[str, Any]:
+    job = get_magic_job(job_id)
+    if job["status"] in {"failed", "paused"}:
+        return _resume_magic_job(job_id, ResumeResearchRequest(provider_id=job.get("provider", {}).get("id")), request.extend_seconds)
+    with _magic_lock:
+        token = _magic_tokens.get(job_id)
+        if token:
+            token.continue_wait(request.extend_seconds)
+    return get_magic_job(job_id)
+
+
 @router.post("/magic/jobs/{job_id}/cancel")
 def cancel_magic_job(job_id: str) -> dict[str, Any]:
     return _stop_magic_job(job_id, "cancelled")
@@ -664,8 +761,10 @@ def _stop_magic_job(job_id: str, status: str) -> dict[str, Any]:
         job = workspace.get_magic_job(job_id, include_snapshot=False)
         if not job:
             raise HTTPException(404, "任务不存在")
+        _project(job["project_id"])
         token = _magic_tokens.get(job_id)
-        if not workspace.stop_magic_job(job_id, status, partial_body=token.partial_output if token else ""):
+        if not workspace.stop_magic_job(job_id, status, partial_body=token.partial_output if token else "",
+                                        partial_key=token.partial_key if token else None):
             raise HTTPException(409, "当前任务状态不支持该操作")
         if token:
             token.event.set()
@@ -681,10 +780,16 @@ def pause_magic_job(job_id: str) -> dict[str, Any]:
 
 @router.post("/magic/jobs/{job_id}/resume")
 def resume_magic_job(job_id: str, request: MagicRequest | ResumeResearchRequest | None = None) -> dict[str, Any]:
+    return _resume_magic_job(job_id, request)
+
+
+def _resume_magic_job(job_id: str, request: MagicRequest | ResumeResearchRequest | None,
+                      extend_seconds: int | None = None) -> dict[str, Any]:
     workspace = get_container().workspace
     job = workspace.get_magic_job(job_id)
     if not job:
         raise HTTPException(404, "任务不存在")
+    _project(job["project_id"])
     previous = job.get("request", {})
     if request is None or isinstance(request, ResumeResearchRequest):
         if not job.get("request"):
@@ -706,7 +811,7 @@ def resume_magic_job(job_id: str, request: MagicRequest | ResumeResearchRequest 
         if not workspace.restart_magic_job(job_id, request.model_dump(), _provider_summary(provider), inherit=inherit):
             raise HTTPException(409, "只有暂停、失败或取消的任务可以继续或重试")
         updated = workspace.get_magic_job(job_id) or {}
-    _launch_magic_job(updated, request, provider)
+    _launch_magic_job(updated, request, provider, extend_seconds)
     return _public_magic_job(updated)
 
 
@@ -843,6 +948,7 @@ def get_content_job(job_id: str) -> dict[str, Any]:
         job = _content_jobs.get(job_id)
         if not job:
             raise HTTPException(404, "内容生成任务不存在或应用已重启")
+        _project(job["project_id"])
         return dict(job)
 
 
@@ -922,6 +1028,7 @@ def export_asset(asset_id: str) -> Response:
     asset = get_container().workspace.get_asset(asset_id)
     if not asset:
         raise HTTPException(404, "内容资产不存在")
+    _project(asset["project_id"])
     evidence = "\n".join(
         f"- `{item.get('path', '')}`｜{' › '.join(item.get('heading', []))}"
         for item in asset["evidence"]

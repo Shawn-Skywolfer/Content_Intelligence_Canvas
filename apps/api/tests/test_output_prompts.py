@@ -4,6 +4,7 @@ import json
 import time
 
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -12,7 +13,7 @@ from app.main import app
 def test_output_prompts_reach_model_and_remain_on_node(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
     get_container.cache_clear()
-    client = TestClient(app)
+    client = sign_in(TestClient(app))
     project = client.post("/api/projects", json={"name": "内容项目", "idea": "选题"}).json()
     project_id = project["id"]
     idea = next(node for node in client.get(f"/api/projects/{project_id}/canvas").json()["nodes"] if node["type"] == "idea")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import secrets
 import threading
 import uuid
 from contextlib import contextmanager
@@ -206,6 +207,12 @@ class WorkspaceRepository:
                 """
             )
             project_columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
+            if "owner_id" not in project_columns:
+                db.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS ix_projects_owner ON projects(owner_id, updated_at)")
+            db.execute("""CREATE TABLE IF NOT EXISTS employee_accounts (
+                employee_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, last_login_at TEXT NOT NULL
+            )""")
             if "default_source_id" not in project_columns:
                 db.execute("ALTER TABLE projects ADD COLUMN default_source_id TEXT")
             if "source_ids_json" not in project_columns:
@@ -294,15 +301,16 @@ class WorkspaceRepository:
         return item
 
     def create_project(self, name: str, idea: str, brief: str = "", language: str = "zh-CN", *,
-                       default_source_id: str | None = None, source_ids: list[str] | None = None) -> dict[str, Any]:
+                       default_source_id: str | None = None, source_ids: list[str] | None = None,
+                       owner_id: str | None = None) -> dict[str, Any]:
         project_id = f"prj_{uuid.uuid4().hex}"
         canvas_id = f"cnv_{uuid.uuid4().hex}"
         now = utc_now()
         with self._connect() as db:
             db.execute(
-                """INSERT INTO projects(id,name,idea,brief,created_at,updated_at,default_source_id,source_ids_json)
-                   VALUES(?,?,?,?,?,?,?,?)""",
-                (project_id, name, idea, brief, now, now, *self._wiki_binding(default_source_id, source_ids).values()),
+                """INSERT INTO projects(id,name,idea,brief,created_at,updated_at,default_source_id,source_ids_json,owner_id)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (project_id, name, idea, brief, now, now, *self._wiki_binding(default_source_id, source_ids).values(), owner_id),
             )
             db.execute(
                 "INSERT INTO canvases(id,project_id,viewport_json,updated_at) VALUES(?,?,?,?)",
@@ -329,9 +337,33 @@ class WorkspaceRepository:
             localize_new_project(self, project_id, bool(brief))
         return self.get_project(project_id) or {}
 
-    def list_projects(self) -> list[dict[str, Any]]:
+    def login_employee(self, employee_id: str) -> None:
+        now = utc_now()
         with self._connect() as db:
-            return [self._project(row) for row in db.execute("SELECT * FROM projects ORDER BY updated_at DESC")]
+            db.execute("""INSERT INTO employee_accounts VALUES (?, ?, ?)
+                          ON CONFLICT(employee_id) DO UPDATE SET last_login_at=excluded.last_login_at""",
+                       (employee_id, now, now))
+
+    def employee_exists(self, employee_id: str) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM employee_accounts WHERE employee_id=?", (employee_id,)).fetchone() is not None
+
+    def employee_signing_key(self) -> str:
+        key = self.get_setting("employee_signing_key", None)
+        if key:
+            return key
+        with self._connect() as db:
+            db.execute("INSERT OR IGNORE INTO app_settings(key,value_json,updated_at) VALUES(?,?,?)",
+                       ("employee_signing_key", json.dumps(secrets.token_hex(32)), utc_now()))
+        return self.get_setting("employee_signing_key")
+
+    def list_projects(self, owner_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            if owner_id is None:
+                rows = db.execute("SELECT * FROM projects ORDER BY updated_at DESC")
+            else:
+                rows = db.execute("SELECT * FROM projects WHERE owner_id=? ORDER BY updated_at DESC", (owner_id,))
+            return [self._project(row) for row in rows]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
@@ -851,11 +883,12 @@ class WorkspaceRepository:
                   id,project_id,canvas_id,source_node_id,target_node_id,relation,metadata_json,created_at
                 ) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET source_node_id=excluded.source_node_id, target_node_id=excluded.target_node_id, relation=excluded.relation, metadata_json=excluded.metadata_json
+                WHERE canvas_edges.project_id=excluded.project_id
                 """,
                 (edge_id, project_id, canvas_id, source, target, relation, json.dumps(metadata or {}), now),
             )
             db.execute("UPDATE canvases SET updated_at=? WHERE project_id=?", (now, project_id))
-            row = db.execute("SELECT * FROM canvas_edges WHERE id=?", (edge_id,)).fetchone()
+            row = db.execute("SELECT * FROM canvas_edges WHERE id=? AND project_id=?", (edge_id, project_id)).fetchone()
         return self._decode(row, "metadata_json") or {}
 
     def replace_canvas(self, project_id: str, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
@@ -971,7 +1004,7 @@ class WorkspaceRepository:
     def cancel_magic_job(self, job_id: str) -> bool:
         return self.stop_magic_job(job_id, "cancelled")
 
-    def stop_magic_job(self, job_id: str, status: str, *, partial_body: str = "") -> bool:
+    def stop_magic_job(self, job_id: str, status: str, *, partial_body: str = "", partial_key: str | None = None) -> bool:
         if status not in {"paused", "cancelled"}:
             raise ValueError("无效的任务状态")
         allowed = ("running",) if status == "paused" else ("running", "paused", "failed")
@@ -985,6 +1018,8 @@ class WorkspaceRepository:
             snapshot = json.loads(row["context_snapshot_json"])
             if partial_body:
                 snapshot["partial_body"] = partial_body
+                if partial_key:
+                    snapshot["continuation"] = {"key": partial_key, "text": partial_body}
             self._job_event(db, job_id, row["attempt"], phase, detail, "warning")
             cursor = db.execute(
                 f"UPDATE magic_jobs SET status=?,phase=?,detail=?,updated_at=?,context_snapshot_json=? WHERE job_id=? AND status IN ({','.join('?' for _ in allowed)})",
@@ -1039,11 +1074,11 @@ class WorkspaceRepository:
                 self._job_event(db, row["job_id"], row["attempt"], "任务已中断", "应用重启后任务已中断，请重试", "error")
             db.execute("UPDATE magic_jobs SET status='failed',phase='任务已中断',detail='应用重启后任务已中断，请重新提交',error='应用重启后任务已中断',updated_at=? WHERE status='running'", (utc_now(),))
 
-    def create_studio_job(self, kind: str, request: dict, provider: dict, snapshot: dict) -> dict:
+    def create_studio_job(self, kind: str, request: dict, provider: dict, snapshot: dict, *, owner_id: str | None = None) -> dict:
         job_id = f"studio_{uuid.uuid4().hex}"
         now = utc_now()
         state = {
-            "kind": kind, "request": request, "provider": provider, "progress": 0,
+            "kind": kind, "request": request, "provider": provider, "progress": 0, "owner_id": owner_id,
             "phase": "准备任务", "detail": "正在准备任务", "events": [], "created_at": now, "updated_at": now,
             "stage_completed": snapshot.get("stage_completed"),
         }
@@ -1235,18 +1270,15 @@ class WorkspaceRepository:
         return True
 
     def update_asset(
-        self, asset_id: str, title: str, body: str, evidence: list[dict[str, Any]], status: str = "draft"
+        self, project_id: str, asset_id: str, title: str, body: str, evidence: list[dict[str, Any]], status: str = "draft"
     ) -> dict[str, Any] | None:
-        current = self.get_asset(asset_id)
-        if not current:
-            return None
         with self._connect() as db:
-            db.execute(
+            updated = db.execute(
                 """UPDATE content_assets SET title=?,body=?,evidence_json=?,status=?,version=version+1,
-                updated_at=? WHERE id=?""",
-                (title, body, json.dumps(evidence, ensure_ascii=False), status, utc_now(), asset_id),
+                updated_at=? WHERE id=? AND project_id=?""",
+                (title, body, json.dumps(evidence, ensure_ascii=False), status, utc_now(), asset_id, project_id),
             )
-        return self.get_asset(asset_id)
+        return self.get_asset(asset_id) if updated.rowcount else None
 
     def upsert_provider(self, values: dict[str, Any]) -> dict[str, Any]:
         provider_id = values.get("id") or f"prv_{uuid.uuid4().hex}"

@@ -157,6 +157,12 @@ async function mockServer(t, { failMagic = false, configure = false, browserErro
         assert(!route.startsWith('DELETE /knowledge-sources') && !route.startsWith('DELETE /providers'), 'reuse must not delete Wiki or model');
       }
       switch (route) {
+        case 'POST /auth/employee/login':
+          assert.equal(data.employee_id, '10000001');
+          return json({ employee_id: data.employee_id, token: 'employee-fixture-token' });
+        case 'GET /auth/employee/me':
+          assert.equal(req.headers['x-employee-token'], 'employee-fixture-token');
+          return json({ employee_id: '10000001' });
         case 'GET /health': return json({ status: 'ok', phase: 'fixture' });
         case 'GET /usage/summary': return json({ total_uses: 0 });
         case 'POST /usage/locale':

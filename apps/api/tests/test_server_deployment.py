@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
+from app.api import auth
+from app.services import employee_auth
 from app.api import knowledge
 
 
@@ -17,11 +20,12 @@ def test_zip_import_keeps_agent_context_and_rejects_traversal(tmp_path, monkeypa
     monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
     manifest = KnowledgeManifestRepository(tmp_path / "app.db")
     workspace = WorkspaceRepository(tmp_path / "app.db")
-    monkeypatch.setattr(knowledge, "get_container", lambda: SimpleNamespace(
-        manifest=manifest, workspace=workspace, settings=Settings.from_env(),
-    ))
-    app = FastAPI(); app.include_router(knowledge.router)
-    client = TestClient(app)
+    for module in (knowledge, auth, employee_auth):
+        monkeypatch.setattr(module, "get_container", lambda: SimpleNamespace(
+            manifest=manifest, workspace=workspace, settings=Settings.from_env(),
+        ))
+    app = FastAPI(); app.include_router(knowledge.router); app.include_router(auth.router)
+    client = sign_in(TestClient(app))
     def archive(entries):
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as z:
@@ -38,10 +42,13 @@ def test_zip_import_keeps_agent_context_and_rejects_traversal(tmp_path, monkeypa
     assert client.post("/api/knowledge-sources/upload-zip", content=b"invalid").status_code == 422
 
 
-def test_server_folder_picker_is_disabled(monkeypatch):
+def test_server_folder_picker_is_disabled(tmp_path, monkeypatch):
     monkeypatch.setenv("CIC_SERVER_MODE", "1")
-    app = FastAPI(); app.include_router(knowledge.router)
-    response = TestClient(app).post("/api/system/select-folder")
+    monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
+    from app.container import get_container
+    get_container.cache_clear()
+    app = FastAPI(); app.include_router(knowledge.router); app.include_router(auth.router)
+    response = sign_in(TestClient(app)).post("/api/system/select-folder")
     assert response.status_code == 501 and "服务器" in response.json()["detail"]
 
 

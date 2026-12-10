@@ -9,7 +9,7 @@ const project: Project={id:"p",name:"项目",idea:"问题",brief:"",status:"acti
 const node=(id:string)=>({id,type:"note",title:id,body:"",summary:"",status:"exploring",locked:false,x:0,y:0,width:300,height:200,metadata:{},created_by:"user"});
 const original:CanvasData={id:"c",project_id:"p",nodes:[node("a"),node("b")],edges:[],viewport:{x:0,y:0,zoom:1},updated_at:"2026-10-28T00:00:00Z"};
 const canonical:CanvasData={...original,updated_at:"2026-10-28T00:01:00Z",edges:[{id:"ai-source",source_node_id:"a",target_node_id:"b",relation:"derived_from",metadata:{}}]};
-beforeEach(()=>{setLocale("zh-CN");vi.spyOn(api,"health").mockResolvedValue({status:"ok",phase:""});vi.spyOn(api,"listProjects").mockResolvedValue([project]);vi.spyOn(api,"listSources").mockResolvedValue([]);vi.spyOn(api,"listAssets").mockResolvedValue([]);});
+beforeEach(()=>{ localStorage.setItem("cic.employee_id", "10000001"); localStorage.setItem("cic.employee_token", "employee-fixture"); setLocale("zh-CN");vi.spyOn(api,"health").mockResolvedValue({status:"ok",phase:""});vi.spyOn(api,"listProjects").mockResolvedValue([project]);vi.spyOn(api,"listSources").mockResolvedValue([]);vi.spyOn(api,"listAssets").mockResolvedValue([]);});
 afterEach(()=>{cleanup();vi.restoreAllMocks();});
 it("离开白板前保存并采用服务端合并后的连线，返回时重新读取完整图",async()=>{
   const get=vi.spyOn(api,"getCanvas").mockResolvedValueOnce(original).mockResolvedValue(canonical);

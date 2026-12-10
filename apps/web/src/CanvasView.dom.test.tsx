@@ -155,12 +155,14 @@ describe("任务日志、删除与视频时长", () => {
     fireEvent.change(input, { target: { value: "" } });
     expect(input.value).toBe("");
     fireEvent.click(view.getByRole("button", { name: "生成内容输出节点" }));
-    expect(status).toHaveBeenCalledWith("目标时长：请输入 15–600 秒范围内的整数");
+    expect(status).toHaveBeenCalledWith("目标时长须为不小于 15 秒的整数");
     expect(start).not.toHaveBeenCalled();
-    fireEvent.change(input, { target: { value: "030" } });
-    expect(input.value).toBe("30");
+    fireEvent.change(input, { target: { value: "0" } });
+    expect(input.value).toBe("0");
+    fireEvent.change(input, { target: { value: "01800" } });
+    expect(input.value).toBe("1800");
     fireEvent.click(view.getByRole("button", { name: "生成内容输出节点" }));
-    await waitFor(() => expect(start).toHaveBeenCalledWith(project.id, [ids[0]], expect.any(String), "output", "", false, "video_script", 30, 6));
+    await waitFor(() => expect(start).toHaveBeenCalledWith(project.id, [ids[0]], expect.any(String), "output", "", false, "video_script", 1800, 6));
     view.unmount(); vi.restoreAllMocks();
   });
 

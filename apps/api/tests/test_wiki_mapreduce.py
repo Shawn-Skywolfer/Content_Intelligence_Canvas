@@ -11,6 +11,7 @@ from app.services.ai.cancellation import (
 )
 from app.services.ai.context_budget import json_tokens
 from app.services.ai.gateway import AIProviderGateway, provider_scope
+from app.services.ai.provider_health import ProviderUnavailable
 from app.services.ai.secret_store import LocalSecretStore
 from app.services.knowledge.agent_context import with_agent_context
 from app.services.knowledge.wiki_mapreduce import prepare_wiki_evidence
@@ -128,6 +129,41 @@ def test_wiki_map_threads_observe_parent_cancellation():
     finally:
         canceller.join(4)
     assert seen and all(item is token for item in seen)
+
+
+def test_failed_batch_splits_and_successful_children_survive_resume(monkeypatch):
+    from app.services.knowledge import wiki_mapreduce
+
+    parts = [{"part_id": index, "document_index": 0, "text": f"原文 {index}"} for index in range(1, 5)]
+    monkeypatch.setattr(wiki_mapreduce, "_batches", lambda *_: [parts])
+    wiki = [{"source_id": "wiki", "path": "article.md", "text": "长文章。" * 7000}]
+    token = CancellationToken()
+    calls = []
+    broken = True
+
+    def complete_json(system, prompt):
+        ids = tuple(part["part_id"] for part in json.loads(prompt)["wiki_parts"])
+        calls.append(ids)
+        if len(ids) > 1:
+            raise ProviderUnavailable("超时", reason="timeout")
+        if ids == (4,) and broken:
+            raise ProviderUnavailable("超时", reason="timeout")
+        if ids == (2,) and "上次校验失败" not in system:
+            raise json.JSONDecodeError("invalid", "", 0)
+        return {"evidence": [{"part_id": ids[0], "facts": [f"Fact {ids[0]}"]}]}, {}
+
+    gateway = SimpleNamespace(complete_json=complete_json, context_window=lambda: 8192)
+    with cancellation_scope(token):
+        with pytest.raises(ProviderUnavailable):
+            prepare_wiki_evidence(gateway, wiki, {"instruction": "提炼"})
+        assert len(token.context_snapshot["wiki_map_batches"]) == 3
+        assert calls.count((2,)) == 2
+        assert len(token.context_snapshot["wiki_map_splits"]) == 3
+        broken = False
+        calls.clear()
+        evidence = prepare_wiki_evidence(gateway, wiki, {"instruction": "提炼"})
+    assert calls == [(4,)]
+    assert all(f"Fact {index}" in evidence[0]["text"] for index in range(1, 5))
 
 
 def test_planning_nodes_keep_entities_and_references_without_repeated_excerpts():

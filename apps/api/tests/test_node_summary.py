@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.main import app
@@ -13,7 +14,7 @@ from app.repositories.workspace import WorkspaceRepository
 def test_model_summary_persists_and_full_body_survives_canvas_save(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("CIC_DATA_DIR", str(tmp_path))
     get_container.cache_clear()
-    client = TestClient(app)
+    client = sign_in(TestClient(app))
     project = client.post("/api/projects", json={"idea": "研究一个问题"}).json()
     project_id = project["id"]
     full_body = "## 完整内容\n\n" + "这是必须完整保留的证据与分析。" * 80

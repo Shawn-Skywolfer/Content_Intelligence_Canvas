@@ -838,6 +838,25 @@ html[lang="en"] .provider-extra label:has(input[type="checkbox"]) { display:flex
   .react-flow__minimap svg { display: block; width: 112px; height: 80px; }
   .admin-record-filters { grid-template-columns: minmax(0, 1fr); }
 }
+.employee-login {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: 24px;
+}
+.employee-login-card {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 440px);
+  padding: 28px;
+}
+.employee-login-card h1, .employee-login-card p, .wait-actions p { margin: 0; }
+.sidebar-employee, .wait-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sidebar-employee { padding: 8px; }
+@media (min-width: 931px) {
+  .sidebar-collapsed .sidebar-employee { display: none; }
+}
+.wait-actions p { flex-basis: 100%; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0ms !important;

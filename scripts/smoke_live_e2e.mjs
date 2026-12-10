@@ -267,7 +267,7 @@ export async function run(options, { afterVideo } = {}) {
   let browser, context, page, apiBase, previousProvider, apiOrigin;
   let refreshJob, searchJob, researchJob, testedProvider;
   let wikiName = names.source;
-  let systemPolicy, knowledgePolicy, adminToken, useAdmin;
+  let systemPolicy, knowledgePolicy, adminToken, employeeToken, useAdmin;
   const studioJobs = new Set();
   const magicPath = id => '/api/magic/jobs/' + part(id);
   const settingsPath = path => '/api' + (adminToken ? '/admin' : '') + path;
@@ -320,6 +320,7 @@ export async function run(options, { afterVideo } = {}) {
     const response = await context.request.fetch(apiBase + path, {
       method, data, timeout, maxRedirects: 0, headers: {
         'Accept-Language': 'zh-CN',
+        ...(employeeToken ? { 'X-Employee-Token': employeeToken } : {}),
         ...(adminToken && path.startsWith('/api/admin/') ? { 'X-Admin-Token': adminToken } : {}),
       },
     });
@@ -542,6 +543,11 @@ export async function run(options, { afterVideo } = {}) {
         const health = uiResponse('/api/health', async () => {
           const entry = await page.goto(options.url.href, { waitUntil: 'domcontentloaded', timeout: actionTimeout });
           assert(entry?.ok(), `入口 HTTP ${entry?.status() ?? '无响应'}`);
+          await field('请输入 8 位数字工号').fill('10000001');
+          const loggedIn = await uiResponse('/api/auth/employee/login', () => button('登录').click());
+          employeeToken = (await loggedIn.json()).token;
+          assert(nonempty(employeeToken), '工号登录未返回访问令牌');
+          adminSecrets.push(employeeToken);
         }, { method: 'GET' });
         const response = await health;
         const { origin, pathname } = new URL(response.url());

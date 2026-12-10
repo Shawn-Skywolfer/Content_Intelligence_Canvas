@@ -4,7 +4,7 @@ const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 
-module.exports = async function checkTaskDiagnostics({ page, api, apiUrl, temporary, until }) {
+module.exports = async function checkTaskDiagnostics({ page, api, apiUrl, employeeToken, temporary, until }) {
   let fail = false;
   let releaseStream;
   const streamReady = new Promise((resolve) => { releaseStream = resolve; });
@@ -57,7 +57,8 @@ module.exports = async function checkTaskDiagnostics({ page, api, apiUrl, tempor
     const row = page.locator('.canvas-task').first();
     await until(async () => await row.count() > 0 && (await row.innerText()).includes('运行中'), '运行任务出现在监测栏');
     assert.equal(await row.getByRole('button', { name: '删除任务', exact: true }).isDisabled(), true);
-    const denied = await fetch(`${apiUrl}/api/magic/jobs/${job.job_id}`, { method: 'DELETE' });
+    const headers = { 'X-Employee-Token': employeeToken };
+    const denied = await fetch(`${apiUrl}/api/magic/jobs/${job.job_id}`, { method: 'DELETE', headers });
     assert.equal(denied.status, 409);
     await row.getByRole('button', { name: '查看详情', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '任务完整详情', exact: true });
@@ -88,7 +89,7 @@ module.exports = async function checkTaskDiagnostics({ page, api, apiUrl, tempor
     fail = true;
     const failed = await api(`/api/projects/${project.id}/magic/start`, 'POST', { node_ids: [input.id], instruction: '验证错误反馈', output_type: 'note' });
     await until(async () => (await api(`/api/projects/${project.id}/magic/jobs`)).find((item) => item.job_id === failed.job_id)?.status === 'failed', 'HTTP 429 任务明确失败');
-    const errorLog = await (await fetch(`${apiUrl}/api/magic/jobs/${failed.job_id}/logs/export?format=json`)).json();
+    const errorLog = await (await fetch(`${apiUrl}/api/magic/jobs/${failed.job_id}/logs/export?format=json`, { headers })).json();
     assert.ok(errorLog.logs.some((event) => event.level === 'error' && event.detail.includes('HTTP 429')));
     console.log(JSON.stringify({ v26_checks: 'passed', log_events: exported.logs.length, checks: ['真实流式网关与页面实时进展', '供应商推理文本实时查看与完整记录', 'HTTP和用量', 'LOG下载与持久化', '运行任务禁止删除', '停止后删除保留生成结果', '视频时长清空输入', 'HTTP429错误诊断'] }));
   } finally { releaseStream(); fixture.closeAllConnections(); await new Promise((resolve) => fixture.close(resolve)); }

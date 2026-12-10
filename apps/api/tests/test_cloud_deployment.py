@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import zipfile
 import pytest
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 from app.cloud_deployment import create_cloud_app
 from app.config import Settings
 from app.container import get_container
@@ -31,6 +32,8 @@ def test_cloud_prefix_health_login_errors_and_persistent_data(tmp_path, monkeypa
         assert client.get("/api/projects").status_code == 401
         assert client.get("/ContentIntelligenceCanvas/api/projects").status_code == 401
         client.auth = ("admin", "test-cloud-password")
+        assert client.get("/api/projects").status_code == 401
+        sign_in(client, "/ContentIntelligenceCanvas")
         assert client.get("/api/projects").status_code == 200
         assert client.get("/ContentIntelligenceCanvas/api/projects").status_code == 200
         policy = client.get("/ContentIntelligenceCanvas/api/system/policy")
@@ -56,6 +59,7 @@ def test_cloud_prefix_health_login_errors_and_persistent_data(tmp_path, monkeypa
         assert cors.headers["access-control-allow-origin"] == "https://deployment.example"
         get_container.cache_clear()
         restarted = TestClient(create_cloud_app()); restarted.auth = client.auth
+        restarted.headers.update(client.headers)
         assert restarted.get("/ContentIntelligenceCanvas/api/projects").json()[0]["id"] == project["id"]
     finally:
         get_container.cache_clear()
@@ -69,13 +73,13 @@ def test_cloud_gateway_stripping_and_strict_prefix(tmp_path, monkeypatch):
     monkeypatch.setenv("CIC_STRICT_PREFIX", "0")
     get_container.cache_clear()
     try:
-        compatible = TestClient(create_cloud_app())
+        compatible = sign_in(TestClient(create_cloud_app()))
         assert compatible.get("/api/projects").status_code == 200
         assert compatible.get("/ContentIntelligenceCanvas/api/projects").status_code == 200
         assert compatible.head("/ContentIntelligenceCanvas/api/health/").status_code == 200
 
         monkeypatch.setenv("CIC_STRICT_PREFIX", "1")
-        strict = TestClient(create_cloud_app())
+        strict = sign_in(TestClient(create_cloud_app()), "/ContentIntelligenceCanvas")
         missing = strict.get("/api/projects")
         assert missing.status_code == 404 and missing.json() == {"error": "请求缺少部署服务前缀"}
         assert strict.get("/ContentIntelligenceCanvas/api/projects").status_code == 200

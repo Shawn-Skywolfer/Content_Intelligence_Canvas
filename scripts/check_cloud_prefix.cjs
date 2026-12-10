@@ -28,7 +28,12 @@ const errors=[], requests=[], failedResponses=[];
     await new Promise(resolve => setTimeout(resolve,250));
   }
   assert(ready, '后端未就绪');
-  const created = await fetch(backend + prefix + '/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:'云端前缀验收',idea:'测试白板',brief:''})});
+  const login = await fetch(backend + prefix + '/api/auth/employee/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ employee_id: '10000001' }),
+  });
+  assert(login.ok, '工号登录失败');
+  const employee = await login.json();
+  const created = await fetch(backend + prefix + '/api/projects', {method:'POST', headers:{'Content-Type':'application/json', 'X-Employee-Token':employee.token}, body:JSON.stringify({name:'云端前缀验收',idea:'测试白板',brief:''})});
   assert(created.ok, await created.text());
   gateway = http.createServer(async (req,res) => {
     try {
@@ -36,7 +41,9 @@ const errors=[], requests=[], failedResponses=[];
       if (pathname === '/favicon.ico') {res.writeHead(204);return res.end();}
       if (pathname.startsWith(prefix + '/api/')) {
         const chunks=[]; for await(const chunk of req) chunks.push(chunk);
-        const response = await fetch(backend + req.url, {method:req.method, headers:{'Content-Type':req.headers['content-type'] || 'application/json'}, ...(chunks.length ? {body:Buffer.concat(chunks)} : {})});
+        const headers = { 'Content-Type': req.headers['content-type'] || 'application/json' };
+        if (req.headers['x-employee-token']) headers['X-Employee-Token'] = req.headers['x-employee-token'];
+        const response = await fetch(backend + req.url, {method:req.method, headers, ...(chunks.length ? {body:Buffer.concat(chunks)} : {})});
         res.writeHead(response.status, {'Content-Type':response.headers.get('content-type') || 'application/json'});
         return res.end(Buffer.from(await response.arrayBuffer()));
       }
@@ -56,6 +63,10 @@ const errors=[], requests=[], failedResponses=[];
   const origin = `http://127.0.0.1:${gateway.address().port}`;
   browser = await chromium.launch({headless:true,args:['--no-sandbox'],...(process.env.CIC_CHROMIUM_EXECUTABLE ? {executablePath:process.env.CIC_CHROMIUM_EXECUTABLE} : {})});
   const page = await browser.newPage({viewport:{width:1440,height:1000}});
+  await page.addInitScript(({ employee_id, token }) => {
+    localStorage.setItem('cic.employee_id', employee_id);
+    localStorage.setItem('cic.employee_token', token);
+  }, employee);
   page.on('pageerror', error=>errors.push(String(error)));
   page.on('console', message=>{if(message.type()==='error') errors.push(message.text());});
   page.on('request', request=>requests.push(new URL(request.url()).pathname));

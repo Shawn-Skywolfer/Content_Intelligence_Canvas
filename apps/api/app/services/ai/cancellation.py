@@ -2,12 +2,43 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import math
+import time
 from threading import Event, Lock, Thread
 from typing import Any, Iterator
 
 
 class OperationCancelled(RuntimeError):
     pass
+
+
+class ModelWait:
+    def __init__(self, token: CancellationToken | None) -> None:
+        self.token = token
+        self.started = time.monotonic()
+        self.extended_until = 0.0
+        self.confirm_until = 0.0
+        self.managed = token is not None and token.allow_continue_wait
+
+    def expired(self, deadline: float, *, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        if not self.managed:
+            return now >= deadline
+        assert self.token is not None
+        with self.token.wait_lock:
+            if self.token.unlimited_wait or now < max(deadline, self.extended_until):
+                self.confirm_until = 0
+                return False
+            if not self.confirm_until:
+                self.confirm_until = now + self.token.wait_grace_seconds
+                self.token.pending_waits.add(self)
+            return now >= self.confirm_until
+
+    def close(self) -> None:
+        if self.managed:
+            assert self.token is not None
+            with self.token.wait_lock:
+                self.token.pending_waits.discard(self)
 
 
 class CancellationToken:
@@ -22,8 +53,40 @@ class CancellationToken:
         self.completed_draft = ""
         self.failure: str | None = None
         self.partial_output = ""
+        self.partial_key: str | None = None
         self.context_snapshot: dict[str, Any] = {}
         self.on_context: Any = None
+        self.allow_continue_wait = False
+        self.unlimited_wait = False
+        self.minimum_wait_seconds = 0
+        self.wait_grace_seconds = 300
+        self.wait_lock = Lock()
+        self.pending_waits: set[ModelWait] = set()
+        self.context_lock = Lock()
+
+    def wait_state(self) -> dict[str, Any]:
+        with self.wait_lock:
+            waits = [wait for wait in self.pending_waits if wait.confirm_until]
+            if not waits:
+                return {"awaiting_wait": False, "wait_deadline_at": None}
+            now = time.monotonic()
+            return {
+                "awaiting_wait": True,
+                "wait_deadline_at": time.time() + min(wait.confirm_until for wait in waits) - now,
+                "wait_seconds": int(now - min(wait.started for wait in waits)),
+            }
+
+    def continue_wait(self, seconds: int) -> bool:
+        with self.wait_lock:
+            active = [wait for wait in self.pending_waits if wait.confirm_until]
+            if not active or self.event.is_set():
+                return False
+            if seconds == 0:
+                self.unlimited_wait = True
+            for wait in active:
+                wait.extended_until = time.monotonic() + seconds if seconds else math.inf
+                wait.confirm_until = 0
+            return True
 
     def check(self) -> None:
         if self.failure:
@@ -94,6 +157,7 @@ def checkpoint_context(**updates: Any) -> None:
     token = current_token()
     if token:
         token.check()
-        token.context_snapshot.update(updates)
-        if token.on_context:
-            token.on_context(token.context_snapshot)
+        with token.context_lock:
+            token.context_snapshot.update(updates)
+            if token.on_context:
+                token.on_context(token.context_snapshot)

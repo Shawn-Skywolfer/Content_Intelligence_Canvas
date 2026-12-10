@@ -6,6 +6,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 from pydantic import ValidationError
 
 from app.api import workspace as routes
@@ -30,13 +31,17 @@ def test_384k_boundary_can_be_saved_and_reloaded(tmp_path):
 
 def test_logs_survive_restart_export_all_and_stopped_only_deletion_retains_nodes(tmp_path, monkeypatch):
     repo = WorkspaceRepository(tmp_path / "app.db")
-    project = repo.create_project("日志", "问题", "")
+    project = repo.create_project("日志", "问题", "", owner_id="10000001")
     node = repo.create_node(project["id"], {"title": "保留结果"})
     job = repo.create_magic_job(project["id"], [node["id"]])
     job_id = job["job_id"]
-    monkeypatch.setattr(routes, "get_container", lambda: SimpleNamespace(workspace=repo))
+    from app.api import auth
+    from app.services import employee_auth
+    for module in (routes, auth, employee_auth):
+        monkeypatch.setattr(module, "get_container", lambda: SimpleNamespace(workspace=repo))
     app = FastAPI(); app.include_router(routes.router)
-    client = TestClient(app)
+    app.include_router(auth.router)
+    client = sign_in(TestClient(app))
     assert client.delete(f"/api/magic/jobs/{job_id}").status_code == 409
     def add_logs(index):
         for i in range(110):

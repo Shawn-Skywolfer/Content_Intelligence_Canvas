@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from employee_fixtures import sign_in
 
 from app.container import get_container
 from app.domain.knowledge import KnowledgeHit
@@ -38,7 +39,7 @@ def search_source(tmp_path, monkeypatch):
     get_container.cache_clear()
     container = get_container()
     container.manifest.upsert_source("wiki", "测试 Wiki", str(tmp_path))
-    yield TestClient(app), container
+    yield sign_in(TestClient(app)), container
     get_container.cache_clear()
 
 
@@ -211,7 +212,7 @@ https://example.com/beta
     )
     monkeypatch.setenv("CIC_DATA_DIR", str(data_dir))
     get_container.cache_clear()
-    client = TestClient(app)
+    client = sign_in(TestClient(app))
 
     source = client.post(
         "/api/knowledge-sources", json={"name": "测试 Wiki", "root_path": (

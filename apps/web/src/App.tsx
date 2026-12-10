@@ -1,3 +1,4 @@
+import { normalizeNumber } from "./numericInput";
 import InfoTip from "./InfoTip";
 import { t, useLocale, getLocale, setLocale, uiMessage, type Locale } from "./i18n";
 import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useRef, useState } from "react";
@@ -5,12 +6,12 @@ import CanvasView from "./CanvasView";
 import AssetView from "./AssetView";
 import SettingsView from "./SettingsView";
 import StudioView from "./StudioView";
-import { ModelWait, ResumeWithModel, TaskModelPicker, useTaskModels } from "./TaskModel";
+import { ModelWait, ContinueWaitActions, ResumeWithModel, TaskModelPicker, useTaskModels } from "./TaskModel";
 import AdminDashboard from "./AdminDashboard";
 import { boundWikiIds, enabledWikis, WikiBindingFields, wikiLabel } from "./WikiBinding";
 import { installUsageTracker, isAdminHash, syncUsageLocale } from "./usage";
 import {
-  api, CanvasData, ContentAsset,
+  api, ApiError, employeeIdKey, employeeTokenKey, CanvasData, ContentAsset,
   Project, ResearchJob, ResearchRun, Source, KnowledgePolicy, SystemPolicy, WikiBinding,
 } from "./api";
 
@@ -67,6 +68,11 @@ class CanvasErrorBoundary extends Component<{ children: ReactNode; onRetry: () =
 export default function App() {
   const [admin, setAdmin] = useState(() => isAdminHash(window.location.hash));
   const [visitedWorkspace, setVisitedWorkspace] = useState(!admin);
+  const [employeeId, setEmployeeId] = useState(() => localStorage.getItem(employeeTokenKey) ? localStorage.getItem(employeeIdKey) : null);
+  const [loginId, setLoginId] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+  const locale = useLocale();
 
   useEffect(() => {
     function updateRoute() {
@@ -78,18 +84,81 @@ export default function App() {
     return () => window.removeEventListener("hashchange", updateRoute);
   }, []);
 
+  useEffect(() => {
+    function syncEmployee(event: StorageEvent) {
+      if (event.key === employeeTokenKey || event.key === employeeIdKey || event.key === null) {
+        setEmployeeId(localStorage.getItem(employeeTokenKey) ? localStorage.getItem(employeeIdKey) : null);
+      }
+    }
+    window.addEventListener("storage", syncEmployee);
+    return () => window.removeEventListener("storage", syncEmployee);
+  }, []);
+
   function changeLocale(next: Locale) {
     setLocale(next);
     syncUsageLocale(next);
   }
 
+  function clearEmployee() {
+    localStorage.removeItem(employeeTokenKey);
+    localStorage.removeItem(employeeIdKey);
+    setEmployeeId(null);
+    setLoginId("");
+  }
+
+  useEffect(() => {
+    if (!employeeId || admin) return;
+    let active = true;
+    void api.employeeMe().catch((error) => {
+      if (active && error instanceof ApiError && error.status === 401) clearEmployee();
+    });
+    return () => { active = false; };
+  }, [employeeId, admin]);
+
+  async function login(event: React.FormEvent) {
+    event.preventDefault();
+    if (!/^[0-9]{8}$/.test(loginId)) {
+      setLoginError(t("请输入 8 位数字工号"));
+      return;
+    }
+    setLoggingIn(true);
+    setLoginError("");
+    try {
+      const session = await api.employeeLogin(loginId);
+      localStorage.setItem(employeeTokenKey, session.token);
+      localStorage.setItem(employeeIdKey, session.employee_id);
+      setEmployeeId(session.employee_id);
+    } catch (error) {
+      setLoginError(errorText(error));
+    } finally {
+      setLoggingIn(false);
+    }
+  }
+
   return <>
-    {visitedWorkspace && <div hidden={admin}><Workbench visible={!admin} onLocaleChange={changeLocale} /></div>}
+    {visitedWorkspace && employeeId && <div hidden={admin}><Workbench key={employeeId} employeeId={employeeId} visible={!admin}
+      onLocaleChange={changeLocale} onSwitchEmployee={() => { void api.employeeLogout().catch(() => {}); clearEmployee(); }} /></div>}
+    {!admin && !employeeId && <main className="employee-login">
+      <form className="card employee-login-card" onSubmit={login}>
+        <label className="language-switch"><select aria-label="Language / 界面语言" value={locale} onChange={(event) => changeLocale(event.target.value as Locale)}>
+          <option value="zh-CN">简体中文</option><option value="en">English</option>
+        </select></label>
+        <h1>{t("内容智能工作台")}</h1>
+        <p>{t("无需验证，首次输入自动创建个人空间；同一工号跨次登录可找回全部历史项目与生成内容。")}</p>
+        <label>{t("请输入 8 位数字工号")}<input type="text" inputMode="numeric" autoComplete="username" maxLength={8} value={loginId}
+          onChange={(event) => setLoginId(event.target.value.replace(/[^0-9]/g, ""))} /></label>
+        {loginError && <p role="alert">{loginError}</p>}
+        <button className="primary" disabled={loggingIn}>{t("登录")}</button>
+        <a href="#/admin" onClick={(event) => { event.preventDefault(); window.location.hash = "/admin"; }}>{t("管理员后台")}</a>
+      </form>
+    </main>}
     {admin && <AdminDashboard onLocaleChange={changeLocale} onReturn={() => { window.location.hash = ""; }} />}
   </>;
 }
 
-function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChange: (locale: Locale) => void }) {
+function Workbench({ visible, onLocaleChange, employeeId, onSwitchEmployee }: {
+  visible: boolean; onLocaleChange: (locale: Locale) => void; employeeId: string; onSwitchEmployee: () => void;
+}) {
   const locale = useLocale();
   const [view, setView] = useState<View>(() => window.location.hash === "#/settings" ? "settings" : "home");
   const [transferred, setTransferred] = useState<{ content: string; sourceIds: string[] }>();
@@ -424,6 +493,8 @@ function Workbench({ visible, onLocaleChange }: { visible: boolean; onLocaleChan
         </select>
       </div>
       <div className="system-status"><i className={status.includes(t("失败")) || status.includes(t("无法")) ? "bad" : ""} />{uiMessage(status)}</div>
+      <div className="sidebar-employee"><span>{t("工号 {0}", employeeId)}</span>
+        <button className="secondary" onClick={onSwitchEmployee}>{t("切换工号")}</button></div>
       <div className="sidebar-usage-bar" data-usage-ignore="1">
         <span className="sidebar-usage-badge">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 15v-4m5 4V8m5 7V5" /></svg>
@@ -554,7 +625,7 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
       if (sequence !== followSequence.current) return;
       setJob(current);
     }
-    if (current.status === "paused") return;
+    if (current.status === "paused" || current.status === "cancelled") return;
     if (current.status === "failed") throw new Error(current.error || current.detail || t("研究任务失败"));
     setStatus(current.result?.message || t("研究完成"));
     api.listRuns(activeProject.id)
@@ -573,6 +644,19 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
     catch (error) { setStatus(errorText(error)); }
     finally { setBusy(false); }
   }
+  async function continueWaiting(seconds: number) {
+    if (!job) return;
+    const wasRunning = job.status === "running";
+    try {
+      const updated = await api.continueResearchWait(job.job_id, seconds);
+      if (wasRunning) setJob(updated);
+      else {
+        setBusy(true);
+        await follow(updated, ++followSequence.current);
+      }
+    } catch (error) { setStatus(errorText(error)); }
+    finally { if (!wasRunning) setBusy(false); }
+  }
   return <><PageHeader title={t("快速研究")} />
     <section className="research-layout"><div className="card research-form"><div className="field"><label htmlFor="research-question">{t("研究问题")}</label><textarea id="research-question" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
       <div className="research-brief"><div className="section-title"><div className="heading-with-info"><h3>{t("内容简报")}</h3><InfoTip>{t("保存后会显示在白板「01 输入与简报」的「内容简报」节点；开始研究时自动保存，并作为研究与后续内容创作的要求。")}</InfoTip></div><button type="button" className="text-button" disabled={busy || savingBrief || !!brief.trim()} onClick={() => setBrief(t("目标受众：\n传播目标：\n输出形式：\n核心关注：\n语气与限制："))}>{t("插入简报模板")}</button></div><label>{t("受众、目标与创作要求（可选）")}<textarea value={brief} maxLength={5000} rows={6} disabled={busy || savingBrief} onChange={(event) => { setBrief(event.target.value); setBriefMessage(t("简报有修改，开始研究时会自动保存，也可单独保存")); }} /></label><button type="button" className="secondary" disabled={busy || savingBrief} onClick={saveBrief}>{savingBrief ? t("正在保存…") : t("保存简报")}</button>{briefMessage && <p role="status" className="brief-feedback">{briefMessage}</p>}</div>
@@ -584,13 +668,16 @@ function ResearchView({ onConfigureSources, sources, project, busy, setBusy, set
         {wikis.length > 0 ? <button type="button" className="secondary" disabled={busy || savingBrief || !sourceAvailable || sourceId === project.default_source_id} onClick={saveWiki}>{t("保存为项目默认 Wiki")}</button>
           : <button type="button" className="secondary" onClick={onConfigureSources}>{t("查看知识源")}</button>}
       </div>
-      <div className="inline-fields"><label>{t("研究发现数量")} (3–20)<input type="number" min="3" max="20" aria-label={t("研究发现数量")} value={count} onChange={(e) => setCount(e.target.value)} /></label><InfoTip>{t("可填 3–20 条，默认 20 条。数量越多，研究耗时越长；证据不足时会少于目标数量，不凑数。另生成三条内容方向。")}</InfoTip></div>
+      <div className="inline-fields"><label>{t("研究发现数量")} (3–20)<input type="number" min="3" max="20" aria-label={t("研究发现数量")} value={count} onChange={(e) => setCount(normalizeNumber(e.target.value))} /></label><InfoTip>{t("可填 3–20 条，默认 20 条。数量越多，研究耗时越长；证据不足时会少于目标数量，不凑数。另生成三条内容方向。")}</InfoTip></div>
       <TaskModelPicker models={models} value={modelId} onChange={setModelId} disabled={busy} />
       <button data-usage-action="start_research" className="primary large" disabled={busy || savingBrief || !sourceAvailable || !query.trim() || !count.trim() || !Number.isInteger(Number(count)) || Number(count) < 3 || Number(count) > 20} onClick={run}>{busy ? t("正在研究…") : t("开始快速研究")}</button>
       {job && <div className={`research-progress ${job.status}`} aria-live="polite"><div className="progress-heading"><div><small>{job.status === "failed" ? t("任务失败") : job.status === "completed" ? t("任务完成") : t("实时研究进度")}</small><strong>{uiMessage(job.phase)}</strong></div><b>{Math.round(job.progress)}%</b></div><div className="progress-track"><i style={{ width: `${Math.max(2, job.progress)}%` }} /></div><p>{uiMessage(job.detail)}</p>
         {job.failover_notice && <p>{job.failover_notice}</p>}
         {job.status === "running" && <><ModelWait seconds={job.wait_seconds} canPause />
-          {job.progress < 72 && <button className="secondary" onClick={() => { void api.pauseResearchJob(job.job_id).then(setJob).catch((error) => setStatus(errorText(error))); }}>{t("暂停")}</button>}</>}
+          {job.awaiting_wait && <ContinueWaitActions job={job} onContinue={continueWaiting} />}
+          {(job.progress < 72 || job.awaiting_wait) && <button className="secondary" onClick={() => { void api.pauseResearchJob(job.job_id).then(setJob).catch((error) => setStatus(errorText(error))); }}>{t(job.awaiting_wait ? "暂停并换模型" : "暂停")}</button>}
+          <button className="secondary" onClick={() => { void api.cancelResearchJob(job.job_id).then(setJob).catch((error) => setStatus(errorText(error))); }}>{t("取消")}</button></>}
+        {(job.status === "paused" || job.status === "failed") && <button className="secondary" onClick={() => void continueWaiting(300)}>{t("从断点继续")}</button>}
         {(job.status === "failed" || job.status === "paused"
           || (job.status === "running" && job.progress < 72 && job.failover_notice)) &&
           <ResumeWithModel models={models} current={job.provider?.id} pending={busy && job.status !== "running"} onResume={(id) => void resume(id)} />}

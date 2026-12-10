@@ -7,7 +7,7 @@ import { getLocale, setLocale, t, uiMessage } from "./i18n";
 import english from "./locales/en.json";
 afterEach(() => { cleanup(); setLocale("zh-CN"); vi.restoreAllMocks(); });
 it("切换语言保留未提交输入，更新导航、日期语言、标题与语言偏好", async () => {
-  setLocale("zh-CN"); localStorage.setItem("cic.sidebar.collapsed", "false");
+  setLocale("zh-CN"); localStorage.setItem("cic.employee_id", "10000001"); localStorage.setItem("cic.employee_token", "employee-fixture"); localStorage.setItem("cic.sidebar.collapsed", "false");
   vi.spyOn(api, "health").mockResolvedValue({ status: "ok", phase: "test" });
   vi.spyOn(api, "listProjects").mockResolvedValue([]); vi.spyOn(api, "listSources").mockResolvedValue([]);
   const view = render(<App />);

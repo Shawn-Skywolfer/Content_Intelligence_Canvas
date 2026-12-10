@@ -16,6 +16,7 @@ class KnowledgeSourceResponse(BaseModel):
     connector_type: str
     root_path: str
     enabled: bool
+    read_only: bool = False
     parse_status: str = "pending"
     parse_error: str = ""
     article_count: int = 0
